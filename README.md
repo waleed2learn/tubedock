@@ -347,26 +347,30 @@ Donations are **optional** and completely voluntary. TubeDock is free and open-s
 donating does not unlock features or create a support contract. The application contains no payment
 processing, no telemetry, and no wallet functionality.
 
-The following values are placeholders until final wallet details are provided:
-
 ```text
-CRYPTO_CURRENCY = [TO BE PROVIDED]
-NETWORK = [TO BE PROVIDED]
-WALLET_ADDRESS = [TO BE PROVIDED]
+CRYPTO_CURRENCY = USDT
+NETWORK = TRON (TRC-20)
+WALLET_ADDRESS = TA56H7ztQWLucNJSVS4KAMzuVJt7rc7ot6
 ```
 
-- **Cryptocurrency:** `[TO BE PROVIDED]`
-- **Exact blockchain network:** `[TO BE PROVIDED]`
-- **Wallet address:** `[TO BE PROVIDED]`
+- **Cryptocurrency:** `USDT`
+- **Exact blockchain network:** `TRON (TRC-20)`
+- **Wallet address:** `TA56H7ztQWLucNJSVS4KAMzuVJt7rc7ot6`
+
+Wallet address (copy):
+
+```text
+TA56H7ztQWLucNJSVS4KAMzuVJt7rc7ot6
+```
 
 Important:
 
-- Only send the specified cryptocurrency on the exact network shown above. Sending funds through an
+- Only send **USDT on the TRON (TRC-20)** network to the wallet address above. Sending funds through an
   incompatible network may result in **permanent loss**.
 - Never share a private key, recovery phrase, or seed phrase with anyone. The maintainer will never
   ask for one.
-- A QR code will be added only after the exact cryptocurrency, network, and wallet address are
-  confirmed. No QR code is shown for placeholders.
+- Double-check the cryptocurrency, network, and wallet address before sending. Cryptocurrency
+  transfers are irreversible.
 
 ## Legal and responsible use
 
