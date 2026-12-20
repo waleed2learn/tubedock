@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to TubeDock are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-20
+
+Initial public release.
+
+### Added
+
+- Native Linux desktop GUI (Rust + egui/eframe) for `yt-dlp` and `ffmpeg`.
+- Link analysis with a preview card showing title, channel, duration, view count,
+  thumbnail, and playlist details.
+- Video quality presets (Best, 2160p, 1440p, 1080p, 720p, 480p), audio presets
+  (MP3 320 kbps, M4A), and custom `-f` format strings.
+- Container selection (Auto, MP4, MKV, WebM).
+- Multiple links queued at once, with 1–8 parallel downloads, per-job progress,
+  speed, ETA, size, live log, cancel, retry, remove, filters, and *Clear
+  finished*.
+- Playlist downloads:
+  - Automatic single-video vs playlist detection with preview of playlist title,
+    video count, destination folder, and unavailable-entry warnings.
+  - All videos saved in one folder named from the sanitized playlist title.
+  - **Number videos in playlist order** toggle (on by default), saving files as
+    `001 - Title.ext`, `002 - Title.ext`, … using the original playlist index.
+  - Unavailable/private entries skipped with `--ignore-errors`; failed items
+    listed with their reason at the end.
+  - Playlist card with overall progress, current video, saved/failed counts, and
+    expandable per-item checklist.
+  - Retry that skips already-downloaded files, per-job temporary directories,
+    cleanup on cancel/finish, and empty playlist-folder cleanup.
+- Subtitles (manual or auto-generated), SponsorBlock removal, embedded
+  thumbnails and metadata, custom filename templates.
+- Network and access options: cookies from a browser, speed limit, proxy, and
+  extra `yt-dlp` arguments.
+- Settings dialog with tool paths, download folder browser, concurrency,
+  playlist numbering, and four accent colour themes.
+- Dependency check for `yt-dlp`/`ffmpeg` and one-click `yt-dlp -U` update.
+- User-level installer (`install.sh`) with desktop entry and hicolor icons.
+- Unit tests for playlist sanitization, argument building, output parsing, and
+  metadata parsing.
+- GitHub Actions CI (tests, Clippy, dependency audit, release build) and
+  automated Linux release packaging with SHA-256 checksums.
+
+[0.1.0]: https://github.com/waleed2learn/tubedock/releases/tag/v0.1.0

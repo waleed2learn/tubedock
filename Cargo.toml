@@ -1,0 +1,26 @@
+[package]
+name = "tubedock"
+version = "0.1.0"
+edition = "2021"
+description = "TubeDock — a modern desktop GUI for yt-dlp"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "x11",
+    "wayland",
+] }
+egui = "0.29"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
+dirs = "5"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true

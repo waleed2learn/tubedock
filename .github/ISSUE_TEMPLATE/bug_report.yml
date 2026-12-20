@@ -1,0 +1,88 @@
+name: Bug report
+description: Report a problem with TubeDock
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please fill in as much detail as you can.
+
+        **Do not include cookies, tokens, passwords, wallet keys, or other secrets.**
+        Redact personal file paths and URLs before posting logs or screenshots.
+        For security vulnerabilities, follow [SECURITY.md](https://github.com/waleed2learn/tubedock/blob/main/SECURITY.md) instead of opening a public issue.
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Pre-flight checks
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
+        - label: I am using a recent version of yt-dlp (for example, a user-level install that can self-update).
+          required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Paste the link ...
+        2. Click ...
+        3. See error ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: TubeDock version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install TubeDock?
+      options:
+        - Prebuilt release binary
+        - Built from source (cargo)
+        - ./install.sh
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Linux distribution and desktop session
+      placeholder: "e.g. Debian 13, Wayland / GNOME"
+    validations:
+      required: true
+  - type: input
+    id: tools
+    attributes:
+      label: yt-dlp and ffmpeg versions
+      description: Paste the output of `yt-dlp --version` and `ffmpeg -version | head -n 1`.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, screenshots, or error messages
+      description: Expand Show log or Show playlist in TubeDock and paste relevant output. Remove any personal information first.
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Anything else that might help (playlist size, quality preset, relevant settings, etc.).

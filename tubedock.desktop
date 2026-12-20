@@ -1,0 +1,15 @@
+# Launcher template for system-wide or manual installation.
+# ./install.sh writes a user-level copy with absolute paths and installs icons.
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=TubeDock
+GenericName=Video Downloader
+Comment=yt-dlp, but pleasant — a modern desktop GUI for downloading videos and audio
+Exec=tubedock
+Icon=tubedock
+Terminal=false
+Categories=Network;FileTransfer;Video;AudioVideo;
+Keywords=video;audio;download;youtube;yt-dlp;playlist;mp3;
+StartupWMClass=TubeDock
+StartupNotify=true
