@@ -5,6 +5,7 @@ mod config;
 mod engine;
 mod media;
 mod picker;
+mod text;
 mod theme;
 mod views;
 mod widgets;

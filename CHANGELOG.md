@@ -5,6 +5,15 @@ All notable changes to TubeDock are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Arabic text now renders correctly in the UI: added Arabic font fallback,
+  contextual Arabic letter shaping (including lam-alef ligatures), and
+  right-to-left/Bidi visual ordering for display-only text, while keeping
+  paths, filenames, logs, and download data in their original logical form.
+
 ## [0.1.0] - 2026-12-20
 
 Initial public release.

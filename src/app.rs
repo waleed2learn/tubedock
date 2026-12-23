@@ -5,6 +5,7 @@ use crate::engine::{
 };
 use crate::media::{self, MediaInfo};
 use crate::picker::{FolderPicker, PickerTarget};
+use crate::text;
 use crate::theme::{self, Palette};
 use crate::widgets::{self, BtnKind, Icon};
 use eframe::CreationContext;
@@ -1233,11 +1234,11 @@ impl TubeDock {
                                         let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
                                         icon.paint(ui.painter(), r, col, 1.05);
                                         ui.add_space(2.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&t.text).size(13.0).color(pal.text),
-                                            )
-                                            .wrap(),
+                                        text::label_wrapped(
+                                            ui,
+                                            &t.text,
+                                            egui::FontId::proportional(13.0),
+                                            pal.text,
                                         );
                                     });
                                 });
@@ -1370,9 +1371,7 @@ pub fn clipboard_text() -> Option<String> {
 /// Small status pill (green/red dot + text) for dependencies.
 pub fn dep_chip(ui: &mut Ui, ok: bool, text: &str, pal: &Palette) -> egui::Response {
     let font = theme::semibold(11.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font, if ok { pal.muted } else { pal.err });
+    let galley = text::layout_text(ui.painter(), text, font, if ok { pal.muted } else { pal.err });
     let size = Vec2::new(galley.size().x + 30.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();

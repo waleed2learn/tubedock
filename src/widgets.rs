@@ -1,3 +1,4 @@
+use crate::text;
 use crate::theme::{alpha, gradient_round_rect, mix, semibold, Palette};
 use egui::{
     Align2, Color32, CursorIcon, Pos2, Rect, Response, Rounding, Sense, Shape, Stroke, Ui, Vec2,
@@ -347,7 +348,7 @@ pub fn button_sized(
             ic.paint(painter, ir, fg, 1.0);
         }
     } else {
-        let galley = painter.layout_no_wrap(label.to_owned(), font, fg);
+        let galley = text::layout_text(painter, label, font, fg);
         let tw = galley.size().x;
         let iw = if icon.is_some() { icon_px + gap } else { 0.0 };
         let total = tw + iw;
@@ -420,7 +421,7 @@ fn paint_chip(
         Stroke::new(if selected { 1.3_f32 } else { 1.0_f32 }, stroke),
     );
     let font = if selected { semibold(13.0) } else { semibold(12.5) };
-    let galley = painter.layout_no_wrap(label.to_owned(), font, fg);
+    let galley = text::layout_text(painter, label, font, fg);
     let pos = Pos2::new(
         rect.center().x - galley.size().x / 2.0,
         rect.center().y - galley.size().y / 2.0,
@@ -437,9 +438,7 @@ pub fn chip_sized(ui: &mut Ui, label: &str, selected: bool, size: Vec2, enabled:
 /// Auto-width chip.
 pub fn chip(ui: &mut Ui, label: &str, selected: bool, height: f32) -> Response {
     let pal = ui.data(|d| d.get_temp::<Palette>(egui::Id::new("td-palette")).unwrap_or(Palette::from_index(0)));
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), semibold(12.5), pal.text);
+    let galley = text::layout_text(ui.painter(), label, semibold(12.5), pal.text);
     let w = galley.size().x + 26.0;
     paint_chip(ui, label, selected, Vec2::new(w, height), true, &pal)
 }
@@ -447,7 +446,7 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool, height: f32) -> Response {
 /// A small coloured count pill, allocated inline.
 pub fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> Response {
     let font = semibold(11.0);
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+    let galley = text::layout_text(ui.painter(), text, font, fg);
     let size = Vec2::new(galley.size().x + 14.0, galley.size().y + 5.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
@@ -465,7 +464,7 @@ pub fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> Response {
 
 /// Draws a free-standing pill at a given position (for overlays on thumbnails).
 pub fn paint_pill(painter: &egui::Painter, pos: Pos2, text: &str, fg: Color32, bg: Color32) -> Rect {
-    let galley = painter.layout_no_wrap(text.to_owned(), semibold(11.0), fg);
+    let galley = text::layout_text(painter, text, semibold(11.0), fg);
     let size = Vec2::new(galley.size().x + 12.0, galley.size().y + 5.0);
     let rect = Rect::from_min_size(pos, size);
     painter.rect_filled(rect, Rounding::same(size.y / 2.0), bg);
@@ -499,7 +498,8 @@ pub fn toggle_row(ui: &mut Ui, title: &str, subtitle: &str, value: &mut bool) ->
         }
         // Labels
         let title_color = pal.text;
-        painter.text(
+        text::paint_text(
+            painter,
             Pos2::new(rect.left() + 2.0, if subtitle.is_empty() { rect.center().y } else { rect.top() + 11.0 }),
             if subtitle.is_empty() { Align2::LEFT_CENTER } else { Align2::LEFT_CENTER },
             title,
@@ -507,7 +507,8 @@ pub fn toggle_row(ui: &mut Ui, title: &str, subtitle: &str, value: &mut bool) ->
             title_color,
         );
         if !subtitle.is_empty() {
-            painter.text(
+            text::paint_text(
+                painter,
                 Pos2::new(rect.left() + 2.0, rect.bottom() - 11.0),
                 Align2::LEFT_CENTER,
                 subtitle,
