@@ -5,10 +5,11 @@ use crate::config::ACCENTS;
 use crate::engine::{self, Container, Preset};
 use crate::media::{fmt_bytes, fmt_duration, fmt_speed, MediaInfo};
 use crate::picker::{shorten_path, PickerTarget};
+use crate::text;
 use crate::theme::{self, alpha, gradient_round_rect, mix, semibold, Palette};
 use crate::widgets::{self, button, button_sized, chip, chip_sized, icon_button, toggle_row, BtnKind, Icon};
 use egui::{
-    Align, Align2, Color32, Context, CursorIcon, FontId, Frame, Id, Label, Layout, Margin, Response,
+    Align, Align2, Color32, Context, CursorIcon, FontId, Frame, Id, Layout, Margin, Response,
     RichText, Rounding, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use std::path::Path;
@@ -38,10 +39,11 @@ impl TubeDock {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let n = extract_urls(&self.url_input).len();
                     if n > 1 {
-                        ui.label(
-                            RichText::new(format!("{n} links detected"))
-                                .size(11.0)
-                                .color(mix(pal.accent, Color32::WHITE, 0.35)),
+                        text::label_line(
+                            ui,
+                            &format!("{n} links detected"),
+                            FontId::proportional(11.0),
+                            mix(pal.accent, Color32::WHITE, 0.35),
                         );
                     }
                 });
@@ -162,9 +164,12 @@ impl TubeDock {
                                 ui.add_space(2.0);
                                 ui.vertical(|ui| {
                                     ui.label(RichText::new("Reading link…").font(semibold(13.0)).color(pal.text));
-                                    ui.add(
-                                        Label::new(RichText::new(truncate(&url, 44)).size(11.5).color(pal.faint))
-                                            .truncate(),
+                                    let url_short = truncate(&url, 44);
+                                    text::label_truncated(
+                                        ui,
+                                        &url_short,
+                                        FontId::proportional(11.5),
+                                        pal.faint,
                                     );
                                 });
                             });
@@ -183,13 +188,11 @@ impl TubeDock {
                                 let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
                                 Icon::Alert.paint(ui.painter(), r, pal.err, 1.0);
                                 ui.add_space(2.0);
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(&msg)
-                                            .size(12.5)
-                                            .color(mix(pal.err, Color32::WHITE, 0.5)),
-                                    )
-                                    .wrap(),
+                                text::label_wrapped(
+                                    ui,
+                                    &msg,
+                                    FontId::proportional(12.5),
+                                    mix(pal.err, Color32::WHITE, 0.5),
                                 );
                             });
                             ui.add_space(6.0);
@@ -226,12 +229,19 @@ impl TubeDock {
                                 ui.vertical(|ui| {
                                     ui.set_width(ui.available_width());
                                     ui.add_space(1.0);
-                                    ui.add(
-                                        Label::new(RichText::new(&info.title).font(semibold(13.0)).color(pal.text))
-                                            .truncate(),
+                                    text::label_truncated(
+                                        ui,
+                                        &info.title,
+                                        semibold(13.0),
+                                        pal.text,
                                     );
                                     if let Some(up) = &info.uploader {
-                                        ui.add(Label::new(RichText::new(up).size(12.0).color(pal.muted)).truncate());
+                                        text::label_truncated(
+                                            ui,
+                                            up,
+                                            FontId::proportional(12.0),
+                                            pal.muted,
+                                        );
                                     }
                                     ui.add_space(3.0);
                                     if is_pl {
@@ -247,23 +257,20 @@ impl TubeDock {
                                         });
                                         if self.cfg.playlist {
                                             let folder = engine::sanitize_component(&info.title);
-                                            ui.add(
-                                                Label::new(
-                                                    RichText::new(format!("Saves to {folder}/"))
-                                                        .size(11.0)
-                                                        .color(pal.faint),
-                                                )
-                                                .truncate(),
+                                            let saves = format!("Saves to {folder}/");
+                                            text::label_truncated(
+                                                ui,
+                                                &saves,
+                                                FontId::proportional(11.0),
+                                                pal.faint,
                                             )
-                                            .on_hover_text(format!("{folder}/"));
+                                            .on_hover_text(text::display_text(&format!("{folder}/")));
                                         } else {
-                                            ui.add(
-                                                Label::new(
-                                                    RichText::new("Playlist downloads are turned off")
-                                                        .size(11.0)
-                                                        .color(pal.warn),
-                                                )
-                                                .truncate(),
+                                            text::label_truncated(
+                                                ui,
+                                                "Playlist downloads are turned off",
+                                                FontId::proportional(11.0),
+                                                pal.warn,
                                             );
                                         }
                                     }
@@ -273,20 +280,24 @@ impl TubeDock {
                                         .filter(|e| e.unavailable)
                                         .count();
                                     if is_pl && unavailable > 0 {
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(format!(
-                                                    "{unavailable} unavailable {} will be skipped automatically",
-                                                    if unavailable == 1 { "video" } else { "videos" }
-                                                ))
-                                                .size(11.0)
-                                                .color(pal.warn),
-                                            )
-                                            .truncate(),
+                                        let msg = format!(
+                                            "{unavailable} unavailable {} will be skipped automatically",
+                                            if unavailable == 1 { "video" } else { "videos" }
+                                        );
+                                        text::label_truncated(
+                                            ui,
+                                            &msg,
+                                            FontId::proportional(11.0),
+                                            pal.warn,
                                         );
                                     }
                                     if !facts.is_empty() {
-                                        ui.add(Label::new(RichText::new(facts).size(11.5).color(pal.faint)).truncate());
+                                        text::label_truncated(
+                                            ui,
+                                            &facts,
+                                            FontId::proportional(11.5),
+                                            pal.faint,
+                                        );
                                     }
                                 });
                             });
@@ -443,10 +454,11 @@ impl TubeDock {
         );
         let max_chars = (((rect.width() - 118.0) / 6.3).max(12.0)) as usize;
         let shown = shorten_path(Path::new(&self.cfg.download_dir), max_chars);
-        p.text(
+        text::paint_text(
+            p,
             egui::pos2(rect.left() + 39.0, rect.center().y + 6.5),
             Align2::LEFT_CENTER,
-            shown,
+            &shown,
             semibold(12.0),
             pal.text,
         );
@@ -573,10 +585,11 @@ impl TubeDock {
                 ui.add_space(20.0);
                 let sp = self.total_speed();
                 if sp > 0.0 {
-                    ui.label(
-                        RichText::new(format!("Total {}", fmt_speed(sp)))
-                            .font(semibold(12.0))
-                            .color(mix(pal.accent, Color32::WHITE, 0.35)),
+                    text::label_line(
+                        ui,
+                        &format!("Total {}", fmt_speed(sp)),
+                        semibold(12.0),
+                        mix(pal.accent, Color32::WHITE, 0.35),
                     );
                 }
             });
@@ -877,7 +890,12 @@ impl TubeDock {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                 if ok { Icon::Check.paint(ui.painter(), r, pal.ok, 1.05); } else { Icon::Alert.paint(ui.painter(), r, pal.err, 1.0); }
-                ui.label(RichText::new(text).size(12.0).color(if ok { pal.muted } else { pal.err }));
+                text::label_wrapped(
+                    ui,
+                    &text,
+                    FontId::proportional(12.0),
+                    if ok { pal.muted } else { pal.err },
+                );
             });
         }
         ui.add_space(4.0);
@@ -963,9 +981,11 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
                             Vec2::new((avail - bw).max(50.0), 26.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                ui.add(
-                                    Label::new(RichText::new(&job.title).font(semibold(14.0)).color(pal.text))
-                                        .truncate(),
+                                text::label_truncated(
+                                    ui,
+                                    &job.title,
+                                    semibold(14.0),
+                                    pal.text,
                                 );
                             },
                         );
@@ -1035,7 +1055,12 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
                         }
                         (None, _) => job.summary(),
                     };
-                    ui.add(Label::new(RichText::new(sub).size(11.5).color(pal.muted)).truncate());
+                    text::label_truncated(
+                        ui,
+                        &sub,
+                        FontId::proportional(11.5),
+                        pal.muted,
+                    );
                 });
             });
 
@@ -1074,7 +1099,12 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
                             Some(pl) => format!("Waiting for a free slot…  {} videos", pl.total),
                             None => "Waiting for a free slot…".to_string(),
                         };
-                        ui.label(RichText::new(qmsg).size(12.0).color(pal.muted));
+                        text::label_line(
+                            ui,
+                            &qmsg,
+                            FontId::proportional(12.0),
+                            pal.muted,
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             widgets::pill(ui, "QUEUED", pal.muted, alpha(pal.muted, 26));
                         });
@@ -1105,46 +1135,71 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
                             }
                             None => "Downloading".to_string(),
                         };
-                        ui.label(RichText::new(label).font(semibold(12.0)).color(mix(pal.accent, Color32::WHITE, 0.3)));
+                        text::label_line(
+                            ui,
+                            &label,
+                            semibold(12.0),
+                            mix(pal.accent, Color32::WHITE, 0.3),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if job.eta > 0.0 {
-                                ui.label(RichText::new(format!("ETA {}", fmt_duration(job.eta))).size(11.5).color(pal.muted));
+                                text::label_line(
+                                    ui,
+                                    &format!("ETA {}", fmt_duration(job.eta)),
+                                    FontId::proportional(11.5),
+                                    pal.muted,
+                                );
                             }
                             if job.speed > 0.0 {
-                                ui.label(RichText::new(format!("·  {}", fmt_speed(job.speed))).size(11.5).color(pal.muted));
+                                text::label_line(
+                                    ui,
+                                    &format!("·  {}", fmt_speed(job.speed)),
+                                    FontId::proportional(11.5),
+                                    pal.muted,
+                                );
                             }
                             if job.total > 0.0 {
-                                ui.label(RichText::new(format!("·  {}", fmt_bytes(job.total))).size(11.5).color(pal.faint));
+                                text::label_line(
+                                    ui,
+                                    &format!("·  {}", fmt_bytes(job.total)),
+                                    FontId::proportional(11.5),
+                                    pal.faint,
+                                );
                             }
-                            ui.label(
-                                RichText::new(format!("{:.0}%", job.progress * 100.0))
-                                    .font(semibold(13.0))
-                                    .color(pal.text),
+                            text::label_line(
+                                ui,
+                                &format!("{:.0}%", job.progress * 100.0),
+                                semibold(13.0),
+                                pal.text,
                             );
                         });
                     });
                     if let Some((done, failed, _total, _, Some(cur_title))) = &pl_status {
                         ui.add_space(2.0);
-                        ui.add(
-                            Label::new(
-                                RichText::new(format!(
-                                    "{}  ·  {done} saved{}  ·  {}",
-                                    truncate(cur_title, 80),
-                                    if *failed > 0 { format!(" · {failed} failed") } else { String::new() },
-                                    job.summary()
-                                ))
-                                .size(11.0)
-                                .color(pal.muted),
-                            )
-                            .truncate(),
+                        let detail = format!(
+                            "{}  ·  {done} saved{}  ·  {}",
+                            truncate(cur_title, 80),
+                            if *failed > 0 { format!(" · {failed} failed") } else { String::new() },
+                            job.summary()
+                        );
+                        text::label_truncated(
+                            ui,
+                            &detail,
+                            FontId::proportional(11.0),
+                            pal.muted,
                         );
                     }
                 }
                 JobState::Post(text) => {
                     let text = text.clone();
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(text).font(semibold(12.0)).color(mix(pal.warn, Color32::WHITE, 0.25)));
+                        text::label_line(
+                            ui,
+                            &text,
+                            semibold(12.0),
+                            mix(pal.warn, Color32::WHITE, 0.25),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             widgets::pill(ui, "PROCESSING", mix(pal.warn, Color32::WHITE, 0.2), alpha(pal.warn, 34));
                         });
@@ -1181,9 +1236,11 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
                         Icon::Check.paint(ui.painter(), r, if any_failed { pal.warn } else { pal.ok }, 1.1);
                         ui.add_space(1.0);
-                        ui.add(
-                            Label::new(RichText::new(saved_text).size(12.0).color(text_col))
-                                .truncate(),
+                        text::label_truncated(
+                            ui,
+                            &saved_text,
+                            FontId::proportional(12.0),
+                            text_col,
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if let Some((_, failed, _, _)) = &pl_done {
@@ -1199,7 +1256,13 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
                 JobState::Failed(msg) => {
                     let msg = msg.clone();
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(truncate(&msg, 120)).size(12.0).color(mix(pal.err, Color32::WHITE, 0.3)));
+                        let short_msg = truncate(&msg, 120);
+                        text::label_line(
+                            ui,
+                            &short_msg,
+                            FontId::proportional(12.0),
+                            mix(pal.err, Color32::WHITE, 0.3),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             widgets::pill(ui, "FAILED", pal.err, alpha(pal.err, 34));
                         });
@@ -1207,7 +1270,7 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
                 }
                 JobState::Cancelled => {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Cancelled").size(12.0).color(pal.faint));
+                        text::label_line(ui, "Cancelled", FontId::proportional(12.0), pal.faint);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             widgets::pill(ui, "CANCELLED", pal.faint, alpha(pal.faint, 26));
                         });
@@ -1263,13 +1326,11 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
                                 .stick_to_bottom(true)
                                 .show(ui, |ui| {
                                     for line in &job.log {
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(line)
-                                                    .font(FontId::monospace(11.0))
-                                                    .color(pal.muted),
-                                            )
-                                            .wrap(),
+                                        text::label_wrapped(
+                                            ui,
+                                            line,
+                                            FontId::monospace(11.0),
+                                            pal.muted,
                                         );
                                     }
                                 });
@@ -1291,19 +1352,18 @@ fn playlist_items_panel(ui: &mut Ui, job_id: u64, pl: &PlaylistJob, pal: &Palett
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.add(
-                    Label::new(
-                        RichText::new(format!(
-                            "{}  ·  {} saved  ·  {} failed  ·  {} total",
-                            pl.folder,
-                            pl.done(),
-                            pl.failed(),
-                            pl.total
-                        ))
-                        .size(11.0)
-                        .color(pal.muted),
-                    )
-                    .truncate(),
+                let summary = format!(
+                    "{}  ·  {} saved  ·  {} failed  ·  {} total",
+                    pl.folder,
+                    pl.done(),
+                    pl.failed(),
+                    pl.total
+                );
+                text::label_truncated(
+                    ui,
+                    &summary,
+                    FontId::proportional(11.0),
+                    pal.muted,
                 );
             });
             ui.add_space(3.0);
@@ -1324,10 +1384,11 @@ fn playlist_items_panel(ui: &mut Ui, job_id: u64, pl: &PlaylistJob, pal: &Palett
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let (ir, _) = ui.allocate_exact_size(Vec2::new(26.0, 18.0), Sense::hover());
-                            ui.painter().text(
+                            text::paint_text(
+                                ui.painter(),
                                 ir.right_center(),
                                 Align2::RIGHT_CENTER,
-                                format!("{:03}", it.index),
+                                &format!("{:03}", it.index),
                                 FontId::monospace(10.5),
                                 pal.faint,
                             );
@@ -1352,22 +1413,31 @@ fn playlist_items_panel(ui: &mut Ui, job_id: u64, pl: &PlaylistJob, pal: &Palett
                                 Vec2::new((avail - sw).max(60.0), 18.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
-                                    ui.add(
-                                        Label::new(RichText::new(&it.title).size(12.0).color(title_col))
-                                            .truncate(),
+                                    text::label_truncated(
+                                        ui,
+                                        &it.title,
+                                        FontId::proportional(12.0),
+                                        title_col,
                                     );
                                 },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(status_text).size(10.5).color(status_col));
+                                text::label_line(
+                                    ui,
+                                    &status_text,
+                                    FontId::proportional(10.5),
+                                    status_col,
+                                );
                             });
                         });
                         if let ItemStatus::Failed(msg) = &it.status {
                             ui.horizontal(|ui| {
                                 ui.add_space(50.0);
-                                ui.add(
-                                    Label::new(RichText::new(msg).size(11.0).color(mix(pal.err, Color32::WHITE, 0.15)))
-                                        .wrap(),
+                                text::label_wrapped(
+                                    ui,
+                                    msg,
+                                    FontId::proportional(11.0),
+                                    mix(pal.err, Color32::WHITE, 0.15),
                                 );
                             });
                         }
@@ -1562,7 +1632,7 @@ pub fn thumb_image(
         icon.paint(&p, ir, alpha(pal.text, 175), 1.0);
     }
     if let Some(txt) = pill {
-        let g = p.layout_no_wrap(txt.to_string(), semibold(10.0), Color32::WHITE);
+        let g = text::layout_text(&p, txt, semibold(10.0), Color32::WHITE);
         let w = g.size().x + 12.0;
         let h = g.size().y + 5.0;
         widgets::paint_pill(

@@ -1,3 +1,4 @@
+use crate::text;
 use crate::theme::{alpha, semibold, Palette};
 use crate::widgets::{self, button_sized, chip, icon_button, BtnKind, Icon};
 use egui::{Align, Context, Frame, Layout, Margin, Rounding, ScrollArea, Sense, Stroke, Vec2};
@@ -14,6 +15,9 @@ struct Entry {
     path: PathBuf,
 }
 
+/// Built-in egui folder picker (not a native OS dialog).
+/// Folder paths and names stay logical; rendering applies display-only
+/// shaping/bidi transformations without changing stored data.
 pub struct FolderPicker {
     pub open: bool,
     pub target: PickerTarget,
@@ -180,13 +184,11 @@ impl FolderPicker {
                                 }
                             }
                             let path_text = shorten_path(&self.cwd, 62);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(path_text)
-                                        .font(egui::FontId::proportional(12.5))
-                                        .color(pal.text),
-                                )
-                                .truncate(),
+                            text::label_truncated(
+                                ui,
+                                &path_text,
+                                egui::FontId::proportional(12.5),
+                                pal.text,
                             );
                         });
                     });
@@ -261,7 +263,8 @@ impl FolderPicker {
                                         Vec2::splat(18.0),
                                     );
                                     Icon::Folder.paint(p, ir, if is_sel { pal.accent } else { pal.muted }, 0.95);
-                                    p.text(
+                                    text::paint_text(
+                                        p,
                                         egui::pos2(rect.left() + 42.0, rect.center().y),
                                         egui::Align2::LEFT_CENTER,
                                         &ent.name,
@@ -277,7 +280,7 @@ impl FolderPicker {
 
                 if let Some(err) = &self.error {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(err).size(12.0).color(pal.err));
+                    text::label_wrapped(ui, err, egui::FontId::proportional(12.0), pal.err);
                 }
 
                 ui.add_space(8.0);
@@ -332,13 +335,12 @@ impl FolderPicker {
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| dest.to_string_lossy().to_string());
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("Selecting: {name}"))
-                                .size(12.0)
-                                .color(pal.muted),
-                        )
-                        .truncate(),
+                    let selecting = format!("Selecting: {name}");
+                    text::label_truncated(
+                        ui,
+                        &selecting,
+                        egui::FontId::proportional(12.0),
+                        pal.muted,
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if button_sized(ui, "Cancel", None, BtnKind::Secondary, Vec2::new(84.0, 34.0), true).clicked() {

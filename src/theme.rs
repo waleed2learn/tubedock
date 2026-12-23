@@ -129,8 +129,51 @@ fn load_fonts() -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     None
 }
 
+fn arabic_font_candidates() -> Vec<String> {
+    let mut paths = vec![
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf".to_string(),
+        "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf".to_string(),
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".to_string(),
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf".to_string(),
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf".to_string(),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        let dir = home.join(".local/share/fonts");
+        for name in ["NotoSansArabic-Regular.ttf", "DejaVuSans.ttf", "Amiri-Regular.ttf"] {
+            paths.insert(0, dir.join(name).to_string_lossy().to_string());
+        }
+    }
+    paths
+}
+
+fn load_arabic_font() -> Option<Vec<u8>> {
+    for path in arabic_font_candidates() {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+fn append_arabic(family: &mut Vec<String>, arabic_loaded: bool) {
+    if arabic_loaded && !family.iter().any(|f| f == "td-arabic") {
+        family.push("td-arabic".to_string());
+    }
+}
+
 pub fn install_fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
+    let arabic_loaded = if let Some(arabic) = load_arabic_font() {
+        fonts
+            .font_data
+            .insert("td-arabic".into(), FontData::from_owned(arabic));
+        true
+    } else {
+        false
+    };
+
     if let Some((reg, semi, bold)) = load_fonts() {
         fonts
             .font_data
@@ -147,13 +190,16 @@ pub fn install_fonts(ctx: &Context) {
             .entry(FontFamily::Proportional)
             .or_default()
             .clone();
-        // Custom UI font first, then egui's built-ins (emoji, fallbacks).
+        // Custom UI font first, then egui's built-ins (emoji, fallbacks), then
+        // an Arabic-capable system font for shaped Arabic text.
         let mut regular = vec!["td-reg".to_string()];
         regular.extend(prop.iter().cloned());
+        append_arabic(&mut regular, arabic_loaded);
         fonts.families.insert(FontFamily::Proportional, regular);
 
         let mut semi_family = vec!["td-semi".to_string(), "td-reg".to_string()];
         semi_family.extend(prop.iter().cloned());
+        append_arabic(&mut semi_family, arabic_loaded);
         fonts.families.insert(
             FontFamily::Name("td-semibold".into()),
             semi_family,
@@ -161,15 +207,18 @@ pub fn install_fonts(ctx: &Context) {
 
         let mut bold_family = vec!["td-bold".to_string(), "td-semi".to_string(), "td-reg".to_string()];
         bold_family.extend(prop.iter().cloned());
+        append_arabic(&mut bold_family, arabic_loaded);
         fonts
             .families
             .insert(FontFamily::Name("td-bold".into()), bold_family);
     } else {
-        let prop = fonts
+        let mut prop = fonts
             .families
             .entry(FontFamily::Proportional)
             .or_default()
             .clone();
+        append_arabic(&mut prop, arabic_loaded);
+        fonts.families.insert(FontFamily::Proportional, prop.clone());
         fonts
             .families
             .insert(FontFamily::Name("td-semibold".into()), prop.clone());
@@ -177,6 +226,17 @@ pub fn install_fonts(ctx: &Context) {
             .families
             .insert(FontFamily::Name("td-bold".into()), prop);
     }
+
+    // Keep Latin monospace for logs, but fall back to Arabic when a log line
+    // contains an Arabic title or filename.
+    let mut mono = fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .clone();
+    append_arabic(&mut mono, arabic_loaded);
+    fonts.families.insert(FontFamily::Monospace, mono);
+
     ctx.set_fonts(fonts);
 }
 

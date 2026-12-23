@@ -18,6 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
 dirs = "5"
+unicode-bidi = "0.3"
 
 [profile.release]
 opt-level = 2
