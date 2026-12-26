@@ -15,6 +15,22 @@ pub type JobId = u64;
 
 const PROG_MARK: &str = "##TD_PROG##";
 
+fn temp_dir_for_job(id: JobId) -> PathBuf {
+    std::env::temp_dir().join(format!("tubedock-{}-{}", std::process::id(), id))
+}
+
+/// Ask the whole process group to stop. Negative pid targets the group
+/// created by `process_group(0)` in `spawn_lines`.
+fn signal_group(pid: u32) {
+    let _ = Command::new("kill")
+        .arg("-TERM")
+        .arg(format!("-{pid}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Stop a playlist after this many consecutive items fail with HTTP 403
 /// (e.g. YouTube refusing the media URLs) instead of trying every remaining
 /// entry.
@@ -180,7 +196,7 @@ impl DownloadRequest {
     /// here and are removed when the job ends, keeping the destination folder
     /// clean even after a cancel or crash.
     pub fn temp_dir(&self) -> PathBuf {
-        std::env::temp_dir().join(format!("tubedock-{}-{}", std::process::id(), self.id))
+        temp_dir_for_job(self.id)
     }
 
     /// Absolute folder the finished files land in.
@@ -417,6 +433,7 @@ pub enum Outcome {
     Success { path: Option<String> },
     Failed(String),
     Cancelled,
+    Paused,
 }
 
 #[derive(Clone, Debug)]
@@ -488,11 +505,18 @@ pub enum EngineEvent {
 
 enum Cmd {
     Add(DownloadRequest),
+    Pause(JobId),
+    Resume(DownloadRequest),
     Cancel(JobId),
 }
 
+struct PendingJob {
+    req: DownloadRequest,
+    resume: bool,
+}
+
 type PidMap = Arc<Mutex<HashMap<JobId, u32>>>;
-type CancelSet = Arc<Mutex<HashSet<JobId>>>;
+type FlagSet = Arc<Mutex<HashSet<JobId>>>;
 
 pub struct Engine {
     cmd_tx: Sender<Cmd>,
@@ -507,14 +531,15 @@ impl Engine {
         let (cmd_tx, cmd_rx) = channel::<Cmd>();
         let (evt_tx, evt_rx) = channel::<EngineEvent>();
         let pids: PidMap = Arc::new(Mutex::new(HashMap::new()));
-        let cancelled: CancelSet = Arc::new(Mutex::new(HashSet::new()));
+        let cancelled: FlagSet = Arc::new(Mutex::new(HashSet::new()));
+        let paused: FlagSet = Arc::new(Mutex::new(HashSet::new()));
         let concurrency = Arc::new(AtomicUsize::new(concurrency.max(1)));
         let active = Arc::new(AtomicUsize::new(0));
 
         let t = evt_tx.clone();
         let c = concurrency.clone();
         thread::spawn(move || {
-            manager_loop(cmd_rx, t, pids, cancelled, c, active);
+            manager_loop(cmd_rx, t, pids, cancelled, paused, c, active);
         });
 
         Self {
@@ -527,6 +552,14 @@ impl Engine {
 
     pub fn enqueue(&self, req: DownloadRequest) {
         let _ = self.cmd_tx.send(Cmd::Add(req));
+    }
+
+    pub fn pause(&self, id: JobId) {
+        let _ = self.cmd_tx.send(Cmd::Pause(id));
+    }
+
+    pub fn resume(&self, req: DownloadRequest) {
+        let _ = self.cmd_tx.send(Cmd::Resume(req));
     }
 
     pub fn cancel(&self, id: JobId) {
@@ -542,28 +575,76 @@ fn manager_loop(
     cmd_rx: Receiver<Cmd>,
     tx: Sender<EngineEvent>,
     pids: PidMap,
-    cancelled: CancelSet,
+    cancelled: FlagSet,
+    paused: FlagSet,
     concurrency: Arc<AtomicUsize>,
     active: Arc<AtomicUsize>,
 ) {
-    let mut pending: VecDeque<DownloadRequest> = VecDeque::new();
+    let mut pending: VecDeque<PendingJob> = VecDeque::new();
+    let running: Arc<Mutex<HashSet<JobId>>> = Arc::new(Mutex::new(HashSet::new()));
 
     loop {
         // Drain all queued commands.
         loop {
             match cmd_rx.try_recv() {
-                Ok(Cmd::Add(req)) => pending.push_back(req),
+                Ok(Cmd::Add(req)) => {
+                    let id = req.id;
+                    cancelled.lock().unwrap().remove(&id);
+                    paused.lock().unwrap().remove(&id);
+                    let busy = running.lock().unwrap().contains(&id)
+                        || pending.iter().any(|p| p.req.id == id);
+                    if !busy {
+                        pending.push_back(PendingJob { req, resume: false });
+                    }
+                }
+                Ok(Cmd::Resume(req)) => {
+                    let id = req.id;
+                    // Only start a resume after the previous worker has
+                    // completely stopped; never run two workers for one job.
+                    let busy = running.lock().unwrap().contains(&id)
+                        || pending.iter().any(|p| p.req.id == id);
+                    if busy {
+                        continue;
+                    }
+                    cancelled.lock().unwrap().remove(&id);
+                    paused.lock().unwrap().remove(&id);
+                    pending.push_back(PendingJob { req, resume: true });
+                }
+                Ok(Cmd::Pause(id)) => {
+                    if let Some(pos) = pending.iter().position(|p| p.req.id == id) {
+                        pending.remove(pos);
+                        cancelled.lock().unwrap().remove(&id);
+                        paused.lock().unwrap().remove(&id);
+                        let _ = tx.send(EngineEvent::Finished {
+                            id,
+                            outcome: Outcome::Paused,
+                        });
+                    } else if running.lock().unwrap().contains(&id) {
+                        paused.lock().unwrap().insert(id);
+                        if let Some(pid) = pids.lock().unwrap().get(&id).copied() {
+                            signal_group(pid);
+                        }
+                    }
+                }
                 Ok(Cmd::Cancel(id)) => {
-                    cancelled.lock().unwrap().insert(id);
-                    if let Some(pid) = pids.lock().unwrap().get(&id).copied() {
-                        // Negative pid targets the whole process group (see process_group(0) below).
-                        let _ = Command::new("kill")
-                            .arg("-TERM")
-                            .arg(format!("-{pid}"))
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
+                    if let Some(pos) = pending.iter().position(|p| p.req.id == id) {
+                        let job = pending.remove(pos).unwrap();
+                        cancelled.lock().unwrap().remove(&id);
+                        paused.lock().unwrap().remove(&id);
+                        let _ = std::fs::remove_dir_all(job.req.temp_dir());
+                        let _ = tx.send(EngineEvent::Finished {
+                            id,
+                            outcome: Outcome::Cancelled,
+                        });
+                    } else if running.lock().unwrap().contains(&id) {
+                        cancelled.lock().unwrap().insert(id);
+                        if let Some(pid) = pids.lock().unwrap().get(&id).copied() {
+                            signal_group(pid);
+                        }
+                    } else {
+                        // A pause confirmation may have raced with cancel/remove:
+                        // no worker owns the job any more, so clean up its temp files.
+                        let _ = std::fs::remove_dir_all(temp_dir_for_job(id));
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -574,22 +655,40 @@ fn manager_loop(
         // Start as many jobs as the concurrency limit allows.
         let limit = concurrency.load(Ordering::SeqCst).max(1);
         while active.load(Ordering::SeqCst) < limit {
-            let Some(req) = pending.pop_front() else { break };
-            if cancelled.lock().unwrap().remove(&req.id) {
+            let Some(job) = pending.pop_front() else { break };
+            let id = job.req.id;
+            if running.lock().unwrap().contains(&id) {
+                continue;
+            }
+            if cancelled.lock().unwrap().remove(&id) {
+                let _ = std::fs::remove_dir_all(job.req.temp_dir());
                 let _ = tx.send(EngineEvent::Finished {
-                    id: req.id,
+                    id,
                     outcome: Outcome::Cancelled,
                 });
                 continue;
             }
+            if paused.lock().unwrap().remove(&id) {
+                let _ = tx.send(EngineEvent::Finished {
+                    id,
+                    outcome: Outcome::Paused,
+                });
+                continue;
+            }
             active.fetch_add(1, Ordering::SeqCst);
+            running.lock().unwrap().insert(id);
             let tx = tx.clone();
             let pids = pids.clone();
             let cancelled = cancelled.clone();
+            let paused = paused.clone();
             let active = active.clone();
+            let running = running.clone();
+            let resume = job.resume;
             thread::spawn(move || {
-                run_download(req, tx, pids, cancelled);
+                let outcome = run_download(job.req, tx.clone(), pids, cancelled, paused, resume);
+                running.lock().unwrap().remove(&id);
                 active.fetch_sub(1, Ordering::SeqCst);
+                let _ = tx.send(EngineEvent::Finished { id, outcome });
             });
         }
 
@@ -818,17 +917,15 @@ fn spawn_lines(req: &DownloadRequest) -> std::io::Result<(Child, Receiver<String
     }
 }
 
+fn stop_requested(cancelled: &FlagSet, paused: &FlagSet, id: JobId) -> bool {
+    cancelled.lock().unwrap().contains(&id) || paused.lock().unwrap().contains(&id)
+}
+
 fn terminate_child_group(pid: u32, child: &mut Child) {
     #[cfg(unix)]
     {
         let _ = child;
-        let _ = Command::new("kill")
-            .arg("-TERM")
-            .arg(format!("-{pid}"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        signal_group(pid);
     }
     #[cfg(not(unix))]
     {
@@ -837,37 +934,44 @@ fn terminate_child_group(pid: u32, child: &mut Child) {
     }
 }
 
-fn run_download(req: DownloadRequest, tx: Sender<EngineEvent>, pids: PidMap, cancelled: CancelSet) {
+fn run_download(
+    req: DownloadRequest,
+    tx: Sender<EngineEvent>,
+    pids: PidMap,
+    cancelled: FlagSet,
+    paused: FlagSet,
+    resume: bool,
+) -> Outcome {
     let id = req.id;
     let _ = tx.send(EngineEvent::Started(id));
 
     let tmp = req.temp_dir();
-    let _ = std::fs::remove_dir_all(&tmp);
+    if !resume {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
     if let Err(e) = std::fs::create_dir_all(&tmp) {
-        let _ = tx.send(EngineEvent::Finished {
-            id,
-            outcome: Outcome::Failed(format!("Could not create a temp folder: {e}")),
-        });
-        return;
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Outcome::Failed(format!("Could not create a temp folder: {e}"));
     }
 
     let (mut child, line_rx, reader_handles) = match spawn_lines(&req) {
         Ok(v) => v,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&tmp);
-            let _ = tx.send(EngineEvent::Finished {
-                id,
-                outcome: Outcome::Failed(format!(
-                    "Could not start `{}`: {e}. Check the yt-dlp path in Settings.",
-                    req.ytdlp
-                )),
-            });
-            return;
+            return Outcome::Failed(format!(
+                "Could not start `{}`: {e}. Check the yt-dlp path in Settings.",
+                req.ytdlp
+            ));
         }
     };
 
     let pid = child.id();
     pids.lock().unwrap().insert(id, pid);
+    // Close the race where pause/cancel arrived after the worker started but
+    // before its PID was visible to the manager loop.
+    if stop_requested(&cancelled, &paused, id) {
+        signal_group(pid);
+    }
 
     let mut last_file: Option<String> = None;
     let mut phase_done = false;
@@ -880,7 +984,7 @@ fn run_download(req: DownloadRequest, tx: Sender<EngineEvent>, pids: PidMap, can
     let mut stopped_for_403 = false;
 
     while let Ok(line) = line_rx.recv() {
-        if cancelled.lock().unwrap().contains(&id) {
+        if stop_requested(&cancelled, &paused, id) {
             break;
         }
         let raw = line.trim_end_matches(['\r', '\n']);
@@ -924,7 +1028,7 @@ fn run_download(req: DownloadRequest, tx: Sender<EngineEvent>, pids: PidMap, can
         } else if let Some((n, total)) = parse_item_line(&l) {
             playlist_started = true;
             // Close the previous item before starting the next one.
-            if !cancelled.lock().unwrap().contains(&id) {
+            if !stop_requested(&cancelled, &paused, id) {
                 if flush_item(
                     &mut cur_item,
                     &tx,
@@ -1066,9 +1170,10 @@ fn run_download(req: DownloadRequest, tx: Sender<EngineEvent>, pids: PidMap, can
     }
     pids.lock().unwrap().remove(&id);
     let was_cancelled = cancelled.lock().unwrap().remove(&id);
+    let was_paused = paused.lock().unwrap().remove(&id);
 
-    // A cancelled item is not complete: drop its tracking without reporting.
-    if !was_cancelled {
+    // An interrupted item is not complete: drop its tracking without reporting.
+    if !was_cancelled && !was_paused {
         let _ = flush_item(
             &mut cur_item,
             &tx,
@@ -1080,19 +1185,27 @@ fn run_download(req: DownloadRequest, tx: Sender<EngineEvent>, pids: PidMap, can
     }
     drop(cur_item.take());
 
-    // Remove all temporary files/fragments for this job.
-    let _ = std::fs::remove_dir_all(&tmp);
+    // Paused jobs keep their temp dir so yt-dlp can continue on resume.
+    if !(was_paused && !was_cancelled) {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
-    let outcome = if was_cancelled {
-        Outcome::Cancelled
-    } else if stopped_for_403 {
+    if was_cancelled {
+        return Outcome::Cancelled;
+    }
+    if was_paused {
+        return Outcome::Paused;
+    }
+    if stopped_for_403 {
         let msg = stopped_after_403_message(streak.consecutive_403, items_done, items_failed.len());
         let _ = tx.send(EngineEvent::Log {
             id,
             line: format!("[tubedock] {msg}"),
         });
-        Outcome::Failed(msg)
-    } else if playlist_started {
+        return Outcome::Failed(msg);
+    }
+
+    if playlist_started {
         if items_done > 0 {
             Outcome::Success { path: last_file }
         } else if !items_failed.is_empty() {
@@ -1136,8 +1249,7 @@ fn run_download(req: DownloadRequest, tx: Sender<EngineEvent>, pids: PidMap, can
             }
             Err(e) => Outcome::Failed(format!("Lost track of yt-dlp: {e}")),
         }
-    };
-    let _ = tx.send(EngineEvent::Finished { id, outcome });
+    }
 }
 
 fn parse_progress(rest: &str) -> Option<Progress> {
@@ -1529,6 +1641,78 @@ mod tests {
         assert!(!is_skipped_line("[download] Destination: 001 - Intro.mp4"));
     }
 
+    fn unique_test_id() -> JobId {
+        static NEXT: AtomicUsize = AtomicUsize::new(900_000);
+        NEXT.fetch_add(1, Ordering::SeqCst) as JobId
+    }
+
+    #[cfg(unix)]
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tubedock-test-{}-{}-{name}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn write_script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn wait_event(engine: &Engine, mut pred: impl FnMut(&EngineEvent) -> bool) -> EngineEvent {
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let ev = engine
+                .events
+                .recv_timeout(left)
+                .expect("timed out waiting for an engine event");
+            if pred(&ev) {
+                return ev;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pause_before_pid_insert_stops_worker_and_keeps_temp_dir() {
+        let dir = test_dir("pause-race");
+        let script = write_script(&dir, "yt-dlp", "sleep 30");
+        let id = unique_test_id();
+        let mut req = base_req();
+        req.id = id;
+        req.ytdlp = script.to_string_lossy().to_string();
+        req.out_dir = dir.clone();
+        let tmp = req.temp_dir();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let pids: PidMap = Arc::new(Mutex::new(HashMap::new()));
+        let cancelled: FlagSet = Arc::new(Mutex::new(HashSet::new()));
+        let paused: FlagSet = Arc::new(Mutex::new(HashSet::new()));
+        paused.lock().unwrap().insert(id);
+        let (tx, _rx) = channel::<EngineEvent>();
+
+        let outcome = run_download(req, tx, pids.clone(), cancelled, paused.clone(), false);
+        assert!(matches!(outcome, Outcome::Paused), "expected Paused, got {outcome:?}");
+        assert!(tmp.is_dir(), "paused job must keep its temp dir");
+        assert!(!paused.lock().unwrap().contains(&id));
+        assert!(pids.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn child_path_includes_user_bin_directories_and_keeps_existing() {
         let home = Path::new("/home/alice");
@@ -1666,19 +1850,18 @@ echo "[download] Finished downloading playlist: Fake"
 
         let (tx, rx) = channel();
         let pids: PidMap = Arc::new(Mutex::new(HashMap::new()));
-        let cancelled: CancelSet = Arc::new(Mutex::new(HashSet::new()));
-        run_download(req, tx, pids, cancelled);
+        let cancelled: FlagSet = Arc::new(Mutex::new(HashSet::new()));
+        let paused: FlagSet = Arc::new(Mutex::new(HashSet::new()));
+        let outcome = run_download(req, tx, pids, cancelled, paused, false);
 
         let mut started = 0usize;
         let mut done = 0usize;
         let mut failed = 0usize;
-        let mut outcome = None;
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 EngineEvent::ItemStarted { .. } => started += 1,
                 EngineEvent::ItemDone { .. } => done += 1,
                 EngineEvent::ItemFailed { .. } => failed += 1,
-                EngineEvent::Finished { outcome: o, .. } => outcome = Some(o),
                 _ => {}
             }
         }
@@ -1687,7 +1870,236 @@ echo "[download] Finished downloading playlist: Fake"
         assert_eq!(started, 9);
         assert_eq!(done, 1);
         assert_eq!(failed, 8);
-        assert!(matches!(outcome, Some(Outcome::Success { .. })));
+        assert!(matches!(outcome, Outcome::Success { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_before_pid_insert_stops_worker_and_removes_temp_dir() {
+        let dir = test_dir("cancel-race");
+        let script = write_script(&dir, "yt-dlp", "sleep 30");
+        let id = unique_test_id();
+        let mut req = base_req();
+        req.id = id;
+        req.ytdlp = script.to_string_lossy().to_string();
+        req.out_dir = dir.clone();
+        let tmp = req.temp_dir();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let pids: PidMap = Arc::new(Mutex::new(HashMap::new()));
+        let cancelled: FlagSet = Arc::new(Mutex::new(HashSet::new()));
+        let paused: FlagSet = Arc::new(Mutex::new(HashSet::new()));
+        cancelled.lock().unwrap().insert(id);
+        let (tx, _rx) = channel::<EngineEvent>();
+
+        let outcome = run_download(req, tx, pids.clone(), cancelled.clone(), paused, false);
+        assert!(matches!(outcome, Outcome::Cancelled), "expected Cancelled, got {outcome:?}");
+        assert!(!tmp.exists(), "cancelled job must remove its temp dir");
+        assert!(!cancelled.lock().unwrap().contains(&id));
+        assert!(pids.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_keeps_temp_files_while_fresh_run_wipes_them() {
+        let dir = test_dir("resume-temp");
+        let id = unique_test_id();
+        let mut req = base_req();
+        req.id = id;
+        req.out_dir = dir.clone();
+        let tmp = req.temp_dir();
+        let marker = tmp.join("resume.marker");
+        let result = dir.join("result.txt");
+        let script = write_script(
+            &dir,
+            "yt-dlp",
+            &format!(
+                "if [ -f '{}' ]; then echo kept > '{}'; else echo wiped > '{}'; fi\nexit 0",
+                marker.to_string_lossy(),
+                result.to_string_lossy(),
+                result.to_string_lossy()
+            ),
+        );
+        req.ytdlp = script.to_string_lossy().to_string();
+
+        let make_sets = || {
+            (
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(Mutex::new(HashSet::new())),
+                Arc::new(Mutex::new(HashSet::new())),
+            )
+        };
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(&marker, "keep").unwrap();
+        let (pids, cancelled, paused) = make_sets();
+        let (tx, _rx) = channel::<EngineEvent>();
+        let outcome = run_download(req.clone(), tx, pids, cancelled, paused, true);
+        assert!(matches!(outcome, Outcome::Success { .. }), "expected Success, got {outcome:?}");
+        assert_eq!(std::fs::read_to_string(&result).unwrap().trim(), "kept");
+        assert!(!tmp.exists(), "finished resumed job must clean up its temp dir");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(&marker, "wipe").unwrap();
+        let (pids, cancelled, paused) = make_sets();
+        let (tx, _rx) = channel::<EngineEvent>();
+        let outcome = run_download(req, tx, pids, cancelled, paused, false);
+        assert!(matches!(outcome, Outcome::Success { .. }), "expected Success, got {outcome:?}");
+        assert_eq!(std::fs::read_to_string(&result).unwrap().trim(), "wiped");
+        assert!(!tmp.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pausing_a_queued_job_removes_it_from_pending() {
+        let dir = test_dir("queued-pause");
+        let log = dir.join("invocations.log");
+        let script = write_script(
+            &dir,
+            "yt-dlp",
+            &format!("echo \"$@\" >> '{}'\nsleep 30", log.to_string_lossy()),
+        );
+        let id1 = unique_test_id();
+        let id2 = unique_test_id();
+        let mut req1 = base_req();
+        req1.id = id1;
+        req1.url = "https://example.com/first".into();
+        req1.ytdlp = script.to_string_lossy().to_string();
+        req1.out_dir = dir.clone();
+        let mut req2 = base_req();
+        req2.id = id2;
+        req2.url = "https://example.com/second".into();
+        req2.ytdlp = script.to_string_lossy().to_string();
+        req2.out_dir = dir.clone();
+        let queued_tmp = req2.temp_dir();
+        let _ = std::fs::remove_dir_all(&queued_tmp);
+        std::fs::create_dir_all(&queued_tmp).unwrap();
+        std::fs::write(queued_tmp.join("marker"), "keep").unwrap();
+
+        let req1_tmp = req1.temp_dir();
+        let engine = Engine::new(1);
+        engine.enqueue(req1);
+        wait_event(&engine, |ev| matches!(ev, EngineEvent::Started(ev_id) if *ev_id == id1));
+        engine.enqueue(req2);
+        engine.pause(id2);
+
+        let finished = wait_event(
+            &engine,
+            |ev| matches!(ev, EngineEvent::Finished { id, .. } if *id == id2),
+        );
+        match finished {
+            EngineEvent::Finished { id, outcome } => {
+                assert_eq!(id, id2);
+                assert!(matches!(outcome, Outcome::Paused), "expected Paused, got {outcome:?}");
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            !std::fs::read_to_string(&log).unwrap_or_default().contains("second"),
+            "queued paused job must never be started"
+        );
+        assert!(queued_tmp.join("marker").exists(), "queued pause must keep temp files");
+
+        engine.cancel(id1);
+        let finished = wait_event(
+            &engine,
+            |ev| matches!(ev, EngineEvent::Finished { id, .. } if *id == id1),
+        );
+        match finished {
+            EngineEvent::Finished { outcome, .. } => {
+                assert!(matches!(outcome, Outcome::Cancelled), "expected Cancelled, got {outcome:?}");
+            }
+            _ => unreachable!(),
+        }
+
+        let _ = std::fs::remove_dir_all(&queued_tmp);
+        let _ = std::fs::remove_dir_all(&req1_tmp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_pause_then_resume_continues_with_saved_temp_files() {
+        let dir = test_dir("engine-resume");
+        let id = unique_test_id();
+        let mut req = base_req();
+        req.id = id;
+        req.out_dir = dir.clone();
+        let tmp = req.temp_dir();
+        let marker = tmp.join("kept.marker");
+        let count = dir.join("count");
+        let result = dir.join("result.txt");
+        let script = write_script(
+            &dir,
+            "yt-dlp",
+            &format!(
+                "COUNT='{}'\n\
+                 mkdir -p '{}'\n\
+                 if [ -f \"$COUNT\" ]; then n=$(cat \"$COUNT\"); else n=0; fi\n\
+                 n=$((n + 1)); echo \"$n\" > \"$COUNT\"\n\
+                 if [ \"$n\" -eq 1 ]; then\n\
+                   echo first > '{}'\n\
+                   echo '##TD_PROG##downloading|1|10|10|1|1'\n\
+                   sleep 30\n\
+                 else\n\
+                   if [ -f '{}' ]; then echo kept > '{}'; else echo wiped > '{}'; fi\n\
+                   exit 0\n\
+                 fi",
+                count.to_string_lossy(),
+                tmp.to_string_lossy(),
+                marker.to_string_lossy(),
+                marker.to_string_lossy(),
+                result.to_string_lossy(),
+                result.to_string_lossy()
+            ),
+        );
+        req.ytdlp = script.to_string_lossy().to_string();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let engine = Engine::new(1);
+        engine.enqueue(req.clone());
+        wait_event(&engine, |ev| matches!(ev, EngineEvent::Started(ev_id) if *ev_id == id));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while !marker.exists() {
+            assert!(std::time::Instant::now() < deadline, "fake yt-dlp did not start");
+            thread::sleep(Duration::from_millis(20));
+        }
+        engine.pause(id);
+        let finished = wait_event(
+            &engine,
+            |ev| matches!(ev, EngineEvent::Finished { id: ev_id, .. } if *ev_id == id),
+        );
+        match finished {
+            EngineEvent::Finished { outcome, .. } => {
+                assert!(matches!(outcome, Outcome::Paused), "expected Paused, got {outcome:?}");
+            }
+            _ => unreachable!(),
+        }
+        assert!(marker.exists(), "paused job must keep partial temp files");
+
+        engine.resume(req);
+        let finished = wait_event(
+            &engine,
+            |ev| matches!(ev, EngineEvent::Finished { id: ev_id, .. } if *ev_id == id),
+        );
+        match finished {
+            EngineEvent::Finished { outcome, .. } => {
+                assert!(matches!(outcome, Outcome::Success { .. }), "expected Success, got {outcome:?}");
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(std::fs::read_to_string(&result).unwrap().trim(), "kept");
+        assert!(!tmp.exists(), "finished resumed job must clean up its temp dir");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -1720,17 +2132,16 @@ echo "[download] Finished downloading playlist: Fake"
 
         let (tx, rx) = channel();
         let pids: PidMap = Arc::new(Mutex::new(HashMap::new()));
-        let cancelled: CancelSet = Arc::new(Mutex::new(HashSet::new()));
-        run_download(req, tx, pids, cancelled);
+        let cancelled: FlagSet = Arc::new(Mutex::new(HashSet::new()));
+        let paused: FlagSet = Arc::new(Mutex::new(HashSet::new()));
+        let outcome = run_download(req, tx, pids, cancelled, paused, false);
 
         let mut started = 0usize;
         let mut failed = 0usize;
-        let mut outcome = None;
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 EngineEvent::ItemStarted { .. } => started += 1,
                 EngineEvent::ItemFailed { .. } => failed += 1,
-                EngineEvent::Finished { outcome: o, .. } => outcome = Some(o),
                 _ => {}
             }
         }
@@ -1739,7 +2150,7 @@ echo "[download] Finished downloading playlist: Fake"
         assert_eq!(started, MAX_CONSECUTIVE_403);
         assert_eq!(failed, MAX_CONSECUTIVE_403);
         match outcome {
-            Some(Outcome::Failed(msg)) => {
+            Outcome::Failed(msg) => {
                 assert!(msg.contains("5 consecutive HTTP 403 errors"), "{msg}");
                 assert!(msg.contains("0 saved, 5 failed"), "{msg}");
             }

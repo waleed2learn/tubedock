@@ -30,6 +30,7 @@ pub enum JobState {
     Queued,
     Running,
     Post(String),
+    Paused,
     Done,
     Failed(String),
     Cancelled,
@@ -139,6 +140,18 @@ impl PlaylistJob {
         self.current = None;
         self.current_frac = 0.0;
     }
+
+    /// Keep saved/failed items as they are and put an interrupted item back
+    /// to pending, ready for resume.
+    pub fn suspend_current(&mut self) {
+        for it in &mut self.items {
+            if matches!(it.status, ItemStatus::Running) {
+                it.status = ItemStatus::Pending;
+            }
+        }
+        self.current = None;
+        self.current_frac = 0.0;
+    }
 }
 
 pub struct Job {
@@ -148,7 +161,11 @@ pub struct Job {
     pub channel: Option<String>,
     pub preset: Preset,
     pub container: Container,
+    /// Original request used for this job; resume reuses it unchanged.
+    pub request: DownloadRequest,
     pub state: JobState,
+    pub pausing: bool,
+    pub cancel_requested: bool,
     pub progress: f32,
     pub speed: f64,
     pub eta: f64,
@@ -165,7 +182,10 @@ pub struct Job {
 
 impl Job {
     pub fn is_active(&self) -> bool {
-        matches!(self.state, JobState::Queued | JobState::Running | JobState::Post(_))
+        matches!(
+            self.state,
+            JobState::Queued | JobState::Running | JobState::Post(_) | JobState::Paused
+        )
     }
 
     pub fn matches(&self, f: Filter) -> bool {
@@ -366,8 +386,12 @@ impl TubeDock {
         }
     }
 
+    /// Jobs actively downloading/queued/processing (paused jobs do not count).
     pub fn active_count(&self) -> usize {
-        self.jobs.iter().filter(|j| j.is_active()).count()
+        self.jobs
+            .iter()
+            .filter(|j| matches!(j.state, JobState::Queued | JobState::Running | JobState::Post(_)))
+            .count()
     }
 
     pub fn total_speed(&self) -> f64 {
@@ -499,6 +523,8 @@ impl TubeDock {
                 None
             };
 
+            let playlist_dir = playlist.as_ref().map(|p| p.folder.clone());
+            let request = self.make_request(id, &url, playlist_dir);
             let mut job = Job {
                 id,
                 title,
@@ -506,7 +532,10 @@ impl TubeDock {
                 channel,
                 preset: self.cfg.preset,
                 container: self.cfg.container,
+                request: request.clone(),
                 state: JobState::Queued,
+                pausing: false,
+                cancel_requested: false,
                 progress: 0.0,
                 speed: 0.0,
                 eta: 0.0,
@@ -536,10 +565,8 @@ impl TubeDock {
                 }
             }
 
-            let playlist_dir = job.playlist.as_ref().map(|p| p.folder.clone());
-            let req = self.make_request(id, &url, playlist_dir);
             self.jobs.push(job);
-            self.engine.enqueue(req);
+            self.engine.enqueue(request);
             added += 1;
         }
 
@@ -559,20 +586,96 @@ impl TubeDock {
     }
 
     pub fn cancel_job(&mut self, id: JobId) {
-        self.engine.cancel(id);
         let now = self.time;
+        let mut paused = false;
+        let mut active = false;
+        if let Some(j) = self.job_mut(id) {
+            match j.state {
+                JobState::Paused => {
+                    let _ = std::fs::remove_dir_all(j.request.temp_dir());
+                    j.state = JobState::Cancelled;
+                    j.finished = Some(now);
+                    j.speed = 0.0;
+                    j.eta = 0.0;
+                    j.pausing = false;
+                    j.cancel_requested = false;
+                    if let Some(pl) = j.playlist.as_mut() {
+                        pl.suspend_current();
+                        if pl.done() == 0 {
+                            let _ = std::fs::remove_dir(&pl.folder_path);
+                        }
+                    }
+                    j.log.push("[tubedock] Cancelled".into());
+                    paused = true;
+                }
+                JobState::Queued | JobState::Running | JobState::Post(_) => {
+                    j.cancel_requested = true;
+                    active = true;
+                }
+                _ => {}
+            }
+        }
+        if paused || !active {
+            return;
+        }
+        self.engine.cancel(id);
         if let Some(j) = self.job_mut(id) {
             if matches!(j.state, JobState::Queued) {
                 // Engine will confirm shortly; give immediate feedback.
                 j.state = JobState::Cancelled;
+                j.pausing = false;
                 j.finished = Some(now);
             }
+        }
+    }
+
+    pub fn pause_job(&mut self, id: JobId) {
+        let mut requested = false;
+        if let Some(j) = self.job_mut(id) {
+            if matches!(j.state, JobState::Queued | JobState::Running)
+                && !j.pausing
+                && !j.cancel_requested
+            {
+                j.pausing = true;
+                j.log.push("[tubedock] Pausing…".into());
+                requested = true;
+            }
+        }
+        if requested {
+            self.engine.pause(id);
+        }
+    }
+
+    pub fn resume_job(&mut self, id: JobId, ctx: &Context) {
+        let mut request = None;
+        if let Some(j) = self.job_mut(id) {
+            // Resume only after the engine has confirmed the pause.
+            if j.state != JobState::Paused {
+                return;
+            }
+            j.state = JobState::Queued;
+            j.pausing = false;
+            j.cancel_requested = false;
+            j.finished = None;
+            j.speed = 0.0;
+            j.eta = 0.0;
+            if let Some(pl) = j.playlist.as_mut() {
+                pl.suspend_current();
+            }
+            j.log.push("[tubedock] Resuming…".into());
+            request = Some(j.request.clone());
+        }
+        if let Some(req) = request {
+            self.engine.resume(req);
+            ctx.request_repaint();
         }
     }
 
     pub fn retry_job(&mut self, id: JobId, ctx: &Context) {
         if let Some(j) = self.job_mut(id) {
             j.state = JobState::Queued;
+            j.pausing = false;
+            j.cancel_requested = false;
             j.progress = 0.0;
             j.speed = 0.0;
             j.eta = 0.0;
@@ -593,14 +696,34 @@ impl TubeDock {
             .map(|j| (j.url.clone(), j.playlist.as_ref().map(|p| p.folder.clone())));
         if let Some((url, playlist_dir)) = info {
             let req = self.make_request(id, &url, playlist_dir);
+            if let Some(j) = self.job_mut(id) {
+                j.request = req.clone();
+            }
             self.engine.enqueue(req);
         }
         ctx.request_repaint();
     }
 
     pub fn remove_job(&mut self, id: JobId) {
-        // Stop any process still running for this card.
-        self.engine.cancel(id);
+        let mut paused_temp = None;
+        let mut active = false;
+        if let Some(j) = self.jobs.iter().find(|j| j.id == id) {
+            if j.state == JobState::Paused {
+                paused_temp = Some(j.request.temp_dir());
+            } else if matches!(
+                j.state,
+                JobState::Queued | JobState::Running | JobState::Post(_)
+            ) {
+                active = true;
+            }
+        }
+        if let Some(tmp) = paused_temp {
+            let _ = std::fs::remove_dir_all(tmp);
+        }
+        if active {
+            // Stop any process still running for this card.
+            self.engine.cancel(id);
+        }
         self.jobs.retain(|j| j.id != id);
     }
 
@@ -713,7 +836,10 @@ impl TubeDock {
                             j.downloaded = 0.0;
                             j.total = 0.0;
                             j.progress = (completed / total_f).clamp(0.0, 1.0);
-                            if !matches!(j.state, JobState::Done | JobState::Failed(_) | JobState::Cancelled) {
+                            if !matches!(
+                                j.state,
+                                JobState::Paused | JobState::Done | JobState::Failed(_) | JobState::Cancelled
+                            ) {
                                 j.state = JobState::Running;
                             }
                         }
@@ -760,7 +886,7 @@ impl TubeDock {
                     if let Some(j) = self.job_mut(id) {
                         let terminal = matches!(
                             j.state,
-                            JobState::Done | JobState::Failed(_) | JobState::Cancelled
+                            JobState::Paused | JobState::Done | JobState::Failed(_) | JobState::Cancelled
                         );
                         if !terminal {
                             if text == "Downloading" || text.starts_with("Downloading item") {
@@ -785,8 +911,11 @@ impl TubeDock {
                     let mut notice: Option<(String, ToastKind)> = None;
                     let now = self.time;
                     if let Some(j) = self.job_mut(id) {
+                        let cancel_requested = j.cancel_requested;
                         j.finished = Some(now);
                         j.speed = 0.0;
+                        j.pausing = false;
+                        j.cancel_requested = false;
                         match &outcome {
                             Outcome::Success { path } => {
                                 j.state = JobState::Done;
@@ -855,6 +984,29 @@ impl TubeDock {
                                     }
                                 }
                                 j.log.push("[tubedock] Cancelled".into());
+                            }
+                            Outcome::Paused => {
+                                if cancel_requested {
+                                    // Cancel won the race against pause confirmation.
+                                    let _ = std::fs::remove_dir_all(j.request.temp_dir());
+                                    j.state = JobState::Cancelled;
+                                    j.eta = 0.0;
+                                    if let Some(pl) = j.playlist.as_mut() {
+                                        pl.suspend_current();
+                                        if pl.done() == 0 {
+                                            let _ = std::fs::remove_dir(&pl.folder_path);
+                                        }
+                                    }
+                                    j.log.push("[tubedock] Cancelled".into());
+                                } else {
+                                    j.finished = None;
+                                    j.state = JobState::Paused;
+                                    j.eta = 0.0;
+                                    if let Some(pl) = j.playlist.as_mut() {
+                                        pl.suspend_current();
+                                    }
+                                    j.log.push("[tubedock] Paused".into());
+                                }
                             }
                         }
                     }
@@ -1255,6 +1407,18 @@ impl TubeDock {
     }
 }
 
+impl Drop for TubeDock {
+    fn drop(&mut self) {
+        // Persistence is out of scope: paused jobs only live for this session,
+        // so clean up their temporary fragments when the app exits.
+        for j in &self.jobs {
+            if matches!(j.state, JobState::Paused) {
+                let _ = std::fs::remove_dir_all(j.request.temp_dir());
+            }
+        }
+    }
+}
+
 impl eframe::App for TubeDock {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
@@ -1398,4 +1562,43 @@ pub fn dep_chip(ui: &mut Ui, ok: bool, text: &str, pal: &Palette) -> egui::Respo
         if ok { pal.muted } else { pal.err },
     );
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(index: usize, title: &str, status: ItemStatus) -> PlaylistItemState {
+        PlaylistItemState {
+            index,
+            title: title.into(),
+            status,
+        }
+    }
+
+    #[test]
+    fn playlist_suspend_keeps_saved_and_failed_items() {
+        let mut pl = PlaylistJob {
+            folder: "Course".into(),
+            folder_path: PathBuf::from("/tmp/Course"),
+            total: 4,
+            current: Some(3),
+            current_frac: 0.4,
+            items: vec![
+                item(1, "One", ItemStatus::Done { already: false }),
+                item(2, "Two", ItemStatus::Done { already: true }),
+                item(3, "Three", ItemStatus::Running),
+                item(4, "Four", ItemStatus::Failed("Unavailable".into())),
+            ],
+        };
+
+        pl.suspend_current();
+
+        assert!(matches!(pl.items[0].status, ItemStatus::Done { already: false }));
+        assert!(matches!(pl.items[1].status, ItemStatus::Done { already: true }));
+        assert!(matches!(pl.items[2].status, ItemStatus::Pending));
+        assert!(matches!(pl.items[3].status, ItemStatus::Failed(_)));
+        assert_eq!(pl.current, None);
+        assert_eq!(pl.current_frac, 0.0);
+    }
 }
