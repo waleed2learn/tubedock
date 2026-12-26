@@ -1,4 +1,4 @@
-use crate::engine::{EngineEvent, ThumbData};
+use crate::engine::{apply_child_path, EngineEvent, ThumbData};
 use serde_json::Value;
 use std::io::Read;
 use std::process::{Command, Output, Stdio};
@@ -127,6 +127,7 @@ fn fetch_meta(ytdlp: &str, url: &str, playlist: bool) -> Result<MediaInfo, Strin
         let url = url.to_string();
         thread::spawn(move || {
             let mut cmd = Command::new(&ytdlp);
+            apply_child_path(&mut cmd);
             cmd.args([
                 "-J",
                 "--flat-playlist",

@@ -1,8 +1,9 @@
 use crate::media::MediaInfo;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -13,6 +14,11 @@ use std::time::Duration;
 pub type JobId = u64;
 
 const PROG_MARK: &str = "##TD_PROG##";
+
+/// Stop a playlist after this many consecutive items fail with HTTP 403
+/// (e.g. YouTube refusing the media URLs) instead of trying every remaining
+/// entry.
+const MAX_CONSECUTIVE_403: usize = 5;
 
 // ───────────────────────────── Choices ─────────────────────────────
 
@@ -424,6 +430,10 @@ pub struct ThumbData {
 pub struct Deps {
     pub ytdlp_version: Option<String>,
     pub ffmpeg_version: Option<String>,
+    /// A JavaScript runtime yt-dlp can use for YouTube's JS challenges.
+    /// yt-dlp enables only Deno by default; Node 22+ is not counted here
+    /// because TubeDock does not pass `--js-runtimes node`.
+    pub js_runtime: Option<String>,
 }
 
 #[derive(Debug)]
@@ -594,31 +604,71 @@ struct TrackedItem {
     already: bool,
 }
 
+/// Tracks consecutive playlist items that failed with HTTP 403. Any other
+/// outcome (success, a skipped/private entry, or a different error) resets the
+/// streak.
+#[derive(Default)]
+struct FailureStreak {
+    consecutive_403: usize,
+}
+
+impl FailureStreak {
+    fn record(&mut self, raw_error: Option<&str>) -> bool {
+        if raw_error.is_some_and(is_403_error) {
+            self.consecutive_403 += 1;
+        } else {
+            self.consecutive_403 = 0;
+        }
+        self.consecutive_403 >= MAX_CONSECUTIVE_403
+    }
+}
+
+fn is_403_error(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    lower.contains("http error 403")
+        || lower.contains("403 forbidden")
+        || lower.contains("403: forbidden")
+}
+
+fn stopped_after_403_message(streak: usize, saved: usize, failed: usize) -> String {
+    format!(
+        "Stopped after {streak} consecutive HTTP 403 errors ({saved} saved, {failed} failed). Install Deno 2.3+, or try cookies or a VPN."
+    )
+}
+
+/// Flush the current item, returning true when the playlist should stop early
+/// because too many consecutive items failed with HTTP 403.
 fn flush_item(
     cur: &mut Option<TrackedItem>,
     tx: &Sender<EngineEvent>,
     id: JobId,
     items_done: &mut usize,
     items_failed: &mut Vec<(usize, String)>,
-) {
-    if let Some(it) = cur.take() {
-        if let Some(err) = it.error {
-            let friendly = friendly_error(&err);
-            items_failed.push((it.index, friendly.clone()));
-            let _ = tx.send(EngineEvent::ItemFailed {
-                id,
-                index: it.index,
-                error: friendly,
-            });
-        } else {
-            *items_done += 1;
-            let _ = tx.send(EngineEvent::ItemDone {
-                id,
-                index: it.index,
-                file: it.file,
-                already: it.already,
-            });
-        }
+    streak: &mut FailureStreak,
+) -> bool {
+    let Some(it) = cur.take() else {
+        return false;
+    };
+    if let Some(err) = it.error {
+        let stop = streak.record(Some(&err));
+        let friendly = friendly_error(&err);
+        items_failed.push((it.index, friendly.clone()));
+        let _ = tx.send(EngineEvent::ItemFailed {
+            id,
+            index: it.index,
+            error: friendly,
+        });
+        stop
+    } else {
+        streak.record(None);
+        *items_done += 1;
+        let _ = tx.send(EngineEvent::ItemDone {
+            id,
+            index: it.index,
+            file: it.file,
+            already: it.already,
+        });
+        false
     }
 }
 
@@ -665,6 +715,36 @@ fn parse_item_line(l: &str) -> Option<(usize, usize)> {
     }
 }
 
+fn build_child_path(existing: Option<&OsStr>, home: &Path) -> OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for extra in [".local/bin", ".deno/bin", ".cargo/bin", "bin"] {
+        let dir = home.join(extra);
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    if let Some(existing) = existing {
+        for dir in std::env::split_paths(existing) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    std::env::join_paths(&dirs)
+        .unwrap_or_else(|_| existing.map(OsStr::to_os_string).unwrap_or_default())
+}
+
+/// Ensure yt-dlp child processes can see tools installed in common per-user
+/// bin folders even when TubeDock was launched from a desktop menu with a
+/// minimal PATH. This matters for yt-dlp's JavaScript runtime (Deno), which
+/// commonly lives in ~/.deno/bin.
+pub(crate) fn apply_child_path(cmd: &mut Command) {
+    if let Some(home) = dirs::home_dir() {
+        let existing = std::env::var_os("PATH");
+        cmd.env("PATH", build_child_path(existing.as_deref(), &home));
+    }
+}
+
 /// Spawn yt-dlp and return a channel of its output lines. On Unix stdout and
 /// stderr share one pipe so per-item errors stay in order with the playlist
 /// item they belong to.
@@ -679,6 +759,7 @@ fn spawn_lines(req: &DownloadRequest) -> std::io::Result<(Child, Receiver<String
         let (w, r) = UnixStream::pair()?;
         let w2 = w.try_clone()?;
         let mut cmd = Command::new(&req.ytdlp);
+        apply_child_path(&mut cmd);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(w)))
@@ -703,6 +784,7 @@ fn spawn_lines(req: &DownloadRequest) -> std::io::Result<(Child, Receiver<String
     #[cfg(not(unix))]
     {
         let mut cmd = Command::new(&req.ytdlp);
+        apply_child_path(&mut cmd);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -733,6 +815,25 @@ fn spawn_lines(req: &DownloadRequest) -> std::io::Result<(Child, Receiver<String
         }
         drop(tx);
         Ok((child, rx, handles))
+    }
+}
+
+fn terminate_child_group(pid: u32, child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = child;
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(format!("-{pid}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        let _ = child.kill();
     }
 }
 
@@ -775,6 +876,8 @@ fn run_download(req: DownloadRequest, tx: Sender<EngineEvent>, pids: PidMap, can
     let mut items_done = 0usize;
     let mut items_failed: Vec<(usize, String)> = Vec::new();
     let mut err_lines: Vec<String> = Vec::new();
+    let mut streak = FailureStreak::default();
+    let mut stopped_for_403 = false;
 
     while let Ok(line) = line_rx.recv() {
         if cancelled.lock().unwrap().contains(&id) {
@@ -822,7 +925,18 @@ fn run_download(req: DownloadRequest, tx: Sender<EngineEvent>, pids: PidMap, can
             playlist_started = true;
             // Close the previous item before starting the next one.
             if !cancelled.lock().unwrap().contains(&id) {
-                flush_item(&mut cur_item, &tx, id, &mut items_done, &mut items_failed);
+                if flush_item(
+                    &mut cur_item,
+                    &tx,
+                    id,
+                    &mut items_done,
+                    &mut items_failed,
+                    &mut streak,
+                ) {
+                    stopped_for_403 = true;
+                    terminate_child_group(pid, &mut child);
+                    break;
+                }
                 cur_item = Some(TrackedItem {
                     index: n,
                     error: None,
@@ -838,7 +952,16 @@ fn run_download(req: DownloadRequest, tx: Sender<EngineEvent>, pids: PidMap, can
             }
         } else if l.starts_with("[download] Finished downloading playlist:") {
             playlist_started = true;
-            flush_item(&mut cur_item, &tx, id, &mut items_done, &mut items_failed);
+            if flush_item(
+                &mut cur_item,
+                &tx,
+                id,
+                &mut items_done,
+                &mut items_failed,
+                &mut streak,
+            ) {
+                stopped_for_403 = true;
+            }
             phase_done = false;
         } else if let Some(rest) = l.strip_prefix("[download] Destination: ") {
             let f = rest.trim().to_string();
@@ -946,7 +1069,14 @@ fn run_download(req: DownloadRequest, tx: Sender<EngineEvent>, pids: PidMap, can
 
     // A cancelled item is not complete: drop its tracking without reporting.
     if !was_cancelled {
-        flush_item(&mut cur_item, &tx, id, &mut items_done, &mut items_failed);
+        let _ = flush_item(
+            &mut cur_item,
+            &tx,
+            id,
+            &mut items_done,
+            &mut items_failed,
+            &mut streak,
+        );
     }
     drop(cur_item.take());
 
@@ -955,6 +1085,13 @@ fn run_download(req: DownloadRequest, tx: Sender<EngineEvent>, pids: PidMap, can
 
     let outcome = if was_cancelled {
         Outcome::Cancelled
+    } else if stopped_for_403 {
+        let msg = stopped_after_403_message(streak.consecutive_403, items_done, items_failed.len());
+        let _ = tx.send(EngineEvent::Log {
+            id,
+            line: format!("[tubedock] {msg}"),
+        });
+        Outcome::Failed(msg)
     } else if playlist_started {
         if items_done > 0 {
             Outcome::Success { path: last_file }
@@ -1112,11 +1249,52 @@ pub fn friendly_error(raw: &str) -> String {
 
 // ───────────────────────────── Dependency checks ─────────────────────────────
 
+fn parse_deno_version(stdout: &str) -> Option<String> {
+    // "deno 2.9.10 (stable, release, x86_64-unknown-linux-gnu)"
+    let mut parts = stdout.lines().next()?.split_whitespace();
+    if parts.next()? != "deno" {
+        return None;
+    }
+    let version = parts.next()?;
+    let version = version.trim_start_matches('v');
+    let core = version.split(['-', '+']).next()?;
+    let mut nums = core.split('.');
+    let major: u64 = nums.next()?.parse().ok()?;
+    let minor: u64 = nums.next().unwrap_or("0").parse().ok()?;
+    let patch: u64 = nums.next().unwrap_or("0").parse().ok()?;
+    // yt-dlp's JavaScript challenge solver requires Deno 2.3+.
+    if (major, minor, patch) >= (2, 3, 0) {
+        Some(format!("Deno {version}"))
+    } else {
+        None
+    }
+}
+
+/// Detect a JavaScript runtime that yt-dlp will use with TubeDock's default
+/// arguments. Only Deno counts: current yt-dlp enables Deno by default, while
+/// Node 22+ would require passing `--js-runtimes node`.
+pub fn detect_js_runtime() -> Option<String> {
+    let mut cmd = Command::new("deno");
+    apply_child_path(&mut cmd);
+    let out = cmd
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_deno_version(&String::from_utf8_lossy(&out.stdout))
+}
+
 pub fn spawn_deps(tx: Sender<EngineEvent>, ytdlp: String, ffmpeg: String) {
     thread::spawn(move || {
         let mut deps = Deps::default();
 
-        if let Ok(out) = Command::new(&ytdlp)
+        let mut ytdlp_cmd = Command::new(&ytdlp);
+        apply_child_path(&mut ytdlp_cmd);
+        if let Ok(out) = ytdlp_cmd
             .arg("--version")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -1149,6 +1327,8 @@ pub fn spawn_deps(tx: Sender<EngineEvent>, ytdlp: String, ffmpeg: String) {
             }
         }
 
+        deps.js_runtime = detect_js_runtime();
+
         let _ = tx.send(EngineEvent::Deps(deps));
     });
 }
@@ -1156,10 +1336,9 @@ pub fn spawn_deps(tx: Sender<EngineEvent>, ytdlp: String, ffmpeg: String) {
 /// Run `yt-dlp -U` (self-update) in the background and report the result as a toast.
 pub fn spawn_update(tx: Sender<EngineEvent>, ytdlp: String) {
     thread::spawn(move || {
-        let result = Command::new(&ytdlp)
-            .arg("-U")
-            .stdin(Stdio::null())
-            .output();
+        let mut cmd = Command::new(&ytdlp);
+        apply_child_path(&mut cmd);
+        let result = cmd.arg("-U").stdin(Stdio::null()).output();
         let msg = match result {
             Ok(out) => {
                 let combined = format!(
@@ -1348,5 +1527,223 @@ mod tests {
             "ERROR: unable to download video data: HTTP Error 404"
         ));
         assert!(!is_skipped_line("[download] Destination: 001 - Intro.mp4"));
+    }
+
+    #[test]
+    fn child_path_includes_user_bin_directories_and_keeps_existing() {
+        let home = Path::new("/home/alice");
+        let existing = OsStr::new("/usr/bin:/home/alice/.local/bin:/bin");
+        let path = build_child_path(Some(existing), home);
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/home/alice/.local/bin"),
+                PathBuf::from("/home/alice/.deno/bin"),
+                PathBuf::from("/home/alice/.cargo/bin"),
+                PathBuf::from("/home/alice/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ]
+        );
+        assert_eq!(dirs.iter().filter(|d| d.ends_with(".local/bin")).count(), 1);
+    }
+
+    #[test]
+    fn detects_http_403_errors() {
+        assert!(is_403_error(
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        ));
+        assert!(is_403_error("ERROR: HTTP Error 403"));
+        assert!(!is_403_error(
+            "ERROR: unable to download video data: HTTP Error 404"
+        ));
+        assert!(!is_403_error(
+            "ERROR: [youtube] abc: Private video. Sign in"
+        ));
+    }
+
+    #[test]
+    fn failure_streak_stops_after_five_consecutive_403s() {
+        let err403 = "ERROR: unable to download video data: HTTP Error 403: Forbidden";
+        let mut streak = FailureStreak::default();
+        for _ in 0..4 {
+            assert!(!streak.record(Some(err403)));
+        }
+        assert_eq!(streak.consecutive_403, 4);
+
+        // A successful item breaks the streak.
+        assert!(!streak.record(None));
+        assert_eq!(streak.consecutive_403, 0);
+
+        // A different error also breaks the streak.
+        for _ in 0..4 {
+            assert!(!streak.record(Some(err403)));
+        }
+        assert!(!streak.record(Some("ERROR: unable to download video data: HTTP Error 404")));
+        assert_eq!(streak.consecutive_403, 0);
+
+        for i in 1..=MAX_CONSECUTIVE_403 {
+            let stop = streak.record(Some(err403));
+            assert_eq!(stop, i == MAX_CONSECUTIVE_403);
+        }
+        assert_eq!(streak.consecutive_403, MAX_CONSECUTIVE_403);
+    }
+
+    #[test]
+    fn stopped_message_is_clear_and_actionable() {
+        let msg = stopped_after_403_message(5, 2, 5);
+        assert!(msg.contains("5 consecutive HTTP 403 errors"));
+        assert!(msg.contains("2 saved"));
+        assert!(msg.contains("5 failed"));
+        assert!(msg.contains("Deno 2.3+"));
+        assert!(msg.contains("cookies"));
+    }
+
+    #[test]
+    fn parses_supported_deno_versions() {
+        assert_eq!(
+            parse_deno_version("deno 2.9.10 (stable, release, x86_64-unknown-linux-gnu)\n"),
+            Some("Deno 2.9.10".into())
+        );
+        assert_eq!(
+            parse_deno_version("deno 2.3.0\n"),
+            Some("Deno 2.3.0".into())
+        );
+        assert_eq!(
+            parse_deno_version("deno 2.10.0-rc.1\n"),
+            Some("Deno 2.10.0-rc.1".into())
+        );
+        assert_eq!(parse_deno_version("deno 2.2.15\n"), None);
+        assert_eq!(parse_deno_version("deno 1.46.3\n"), None);
+        assert_eq!(parse_deno_version("node v22.0.0\n"), None);
+        assert_eq!(parse_deno_version(""), None);
+    }
+
+    #[test]
+    fn playlist_args_do_not_force_overwrites() {
+        let mut r = base_req();
+        r.playlist_dir = Some("Course".into());
+        let args = r.args();
+        assert!(!args.iter().any(|a| a.contains("force-overwrites")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn playlist_success_resets_the_403_streak() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let id = 810_000 + u64::from(std::process::id() % 100_000);
+        let script_dir = std::env::temp_dir().join(format!("tubedock-fake-ytdlp-ok-{id}"));
+        std::fs::create_dir_all(&script_dir).unwrap();
+        let script = script_dir.join("yt-dlp-fake");
+        let body = r#"#!/bin/sh
+i=1
+while [ "$i" -le 4 ]; do
+  echo "[download] Downloading item $i of 9"
+  echo "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+  i=$((i + 1))
+done
+echo "[download] Downloading item 5 of 9"
+echo "[download] Destination: /tmp/tubedock-tests/Course/005 - Ok.mp4"
+i=6
+while [ "$i" -le 9 ]; do
+  echo "[download] Downloading item $i of 9"
+  echo "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+  i=$((i + 1))
+done
+echo "[download] Finished downloading playlist: Fake"
+"#;
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let mut req = base_req();
+        req.id = id;
+        req.playlist_dir = Some("Fake Playlist".into());
+        req.ytdlp = script.to_string_lossy().to_string();
+
+        let (tx, rx) = channel();
+        let pids: PidMap = Arc::new(Mutex::new(HashMap::new()));
+        let cancelled: CancelSet = Arc::new(Mutex::new(HashSet::new()));
+        run_download(req, tx, pids, cancelled);
+
+        let mut started = 0usize;
+        let mut done = 0usize;
+        let mut failed = 0usize;
+        let mut outcome = None;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                EngineEvent::ItemStarted { .. } => started += 1,
+                EngineEvent::ItemDone { .. } => done += 1,
+                EngineEvent::ItemFailed { .. } => failed += 1,
+                EngineEvent::Finished { outcome: o, .. } => outcome = Some(o),
+                _ => {}
+            }
+        }
+        let _ = std::fs::remove_dir_all(&script_dir);
+
+        assert_eq!(started, 9);
+        assert_eq!(done, 1);
+        assert_eq!(failed, 8);
+        assert!(matches!(outcome, Some(Outcome::Success { .. })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn playlist_stops_after_five_consecutive_403_items() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let id = 800_000 + u64::from(std::process::id() % 100_000);
+        let script_dir = std::env::temp_dir().join(format!("tubedock-fake-ytdlp-{id}"));
+        std::fs::create_dir_all(&script_dir).unwrap();
+        let script = script_dir.join("yt-dlp-fake");
+        let body = r#"#!/bin/sh
+i=1
+while [ "$i" -le 10 ]; do
+  echo "[download] Downloading item $i of 10"
+  echo "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+  i=$((i + 1))
+done
+echo "[download] Finished downloading playlist: Fake"
+"#;
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let mut req = base_req();
+        req.id = id;
+        req.playlist_dir = Some("Fake Playlist".into());
+        req.ytdlp = script.to_string_lossy().to_string();
+
+        let (tx, rx) = channel();
+        let pids: PidMap = Arc::new(Mutex::new(HashMap::new()));
+        let cancelled: CancelSet = Arc::new(Mutex::new(HashSet::new()));
+        run_download(req, tx, pids, cancelled);
+
+        let mut started = 0usize;
+        let mut failed = 0usize;
+        let mut outcome = None;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                EngineEvent::ItemStarted { .. } => started += 1,
+                EngineEvent::ItemFailed { .. } => failed += 1,
+                EngineEvent::Finished { outcome: o, .. } => outcome = Some(o),
+                _ => {}
+            }
+        }
+        let _ = std::fs::remove_dir_all(&script_dir);
+
+        assert_eq!(started, MAX_CONSECUTIVE_403);
+        assert_eq!(failed, MAX_CONSECUTIVE_403);
+        match outcome {
+            Some(Outcome::Failed(msg)) => {
+                assert!(msg.contains("5 consecutive HTTP 403 errors"), "{msg}");
+                assert!(msg.contains("0 saved, 5 failed"), "{msg}");
+            }
+            other => panic!("expected early-stop failure, got {other:?}"),
+        }
     }
 }

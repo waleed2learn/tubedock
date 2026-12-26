@@ -1062,6 +1062,12 @@ impl TubeDock {
                         dep_chip(ui, ok, &text, &pal).on_hover_text(
                             "The download engine. Install it or set its path in Settings → Tools.",
                         );
+                        // JavaScript runtime warning (needed for YouTube)
+                        if self.deps.js_runtime.is_none() {
+                            dep_chip(ui, false, "No JS runtime", &pal).on_hover_text(
+                                "YouTube needs Deno 2.3+ so yt-dlp can solve JavaScript challenges. Without it, downloads may fail with HTTP 403. Install Deno, then click Re-check in Settings → Tools.",
+                            );
+                        }
                     });
                 });
             });
