@@ -885,6 +885,10 @@ impl TubeDock {
                 Some(v) => (true, format!("ffmpeg {v}")),
                 None => (false, format!("ffmpeg not found at “{}”", self.settings_draft.ffmpeg_path)),
             },
+            match &self.deps.js_runtime {
+                Some(v) => (true, format!("JavaScript runtime: {v}")),
+                None => (false, "No supported JavaScript runtime — install Deno 2.3+".to_string()),
+            },
         ];
         for (ok, text) in status_rows {
             ui.horizontal(|ui| {
@@ -916,6 +920,14 @@ impl TubeDock {
             ui.add_space(4.0);
             ui.label(
                 RichText::new("Install yt-dlp with your package manager or pip, or point the field above at the binary.")
+                    .size(11.0)
+                    .color(pal.faint),
+            );
+        }
+        if self.deps.js_runtime.is_none() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("YouTube needs Deno 2.3+ for yt-dlp to solve JavaScript challenges. Install Deno, then click Re-check. Node 22+ also works if you add --js-runtimes node to Extra yt-dlp arguments.")
                     .size(11.0)
                     .color(pal.faint),
             );

@@ -13,6 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   contextual Arabic letter shaping (including lam-alef ligatures), and
   right-to-left/Bidi visual ordering for display-only text, while keeping
   paths, filenames, logs, and download data in their original logical form.
+- yt-dlp child processes now receive a `PATH` that also includes
+  `~/.local/bin`, `~/.deno/bin`, `~/.cargo/bin` and `~/bin`, so a Deno
+  JavaScript runtime installed in a per-user folder is found even when
+  TubeDock is launched from the desktop menu with a minimal environment.
+- Playlist jobs now stop early after 5 consecutive HTTP 403 failures and show
+  an actionable message instead of trying every remaining video. A successful
+  video resets the counter, and retrying still skips files that already
+  finished.
+- Added a warning in the top bar and **Settings → Tools** when yt-dlp has no
+  supported JavaScript runtime (Deno 2.3+), which is a common cause of
+  YouTube `HTTP Error 403: Forbidden` failures. README now lists Deno as a
+  runtime dependency.
 
 ## [0.1.0] - 2026-12-20
 

@@ -53,13 +53,19 @@ TubeDock wraps the full power of `yt-dlp` + `ffmpeg` in a fast, keyboard-friendl
   because it can self-update. Distro packages can go stale and refuse `-U`.
 - [ffmpeg](https://ffmpeg.org/) — required for merging separate video/audio streams and for MP3/M4A
   extraction.
+- [Deno](https://deno.com/) 2.3+ — the JavaScript runtime yt-dlp uses to solve YouTube's JavaScript
+  challenges. Without it, yt-dlp warns that no supported runtime is available and YouTube downloads
+  can fail with `HTTP Error 403: Forbidden`. Install it with
+  `curl -fsSL https://deno.land/install.sh | sh`; TubeDock passes `~/.deno/bin` and `~/.local/bin`
+  to yt-dlp even when launched from a desktop menu. (If you prefer Node, yt-dlp requires Node 22+ and
+  `--js-runtimes node` in **Settings → Tools → Extra yt-dlp arguments**.)
 - `xdg-open` — used to open the downloads folder (normally provided by the desktop environment).
 - Optional: `xclip`, `xsel`, or `wl-paste` for the **Paste** button. `Ctrl+V` inside the input box
   works without them.
 
-TubeDock looks for tools in `PATH` plus `~/.local/bin`, `~/.cargo/bin`, and `~/bin`, so it still
-finds `yt-dlp` when started from a desktop launcher with a minimal environment. Custom paths can be
-set in **Settings → Tools**.
+TubeDock looks for tools in `PATH` plus `~/.local/bin`, `~/.deno/bin`, `~/.cargo/bin`, and `~/bin`,
+so it still finds `yt-dlp` and Deno when started from a desktop launcher with a minimal environment.
+Custom paths can be set in **Settings → Tools**.
 
 **Build-time**
 
