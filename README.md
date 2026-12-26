@@ -15,7 +15,10 @@ TubeDock wraps the full power of `yt-dlp` + `ffmpeg` in a fast, keyboard-friendl
 - **Multiple links at once** — paste several URLs separated by whitespace or newlines; they are
   queued together.
 - **Parallel downloads** (1–8 at a time, adjustable from the queue header) with per-job progress,
-  speed, ETA, size, live log output, cancel, retry, and remove.
+  speed, ETA, size, live log output, pause/resume, cancel, retry, and remove.
+- **Pause & Resume** — pause a queued or downloading job to free its concurrency slot while keeping
+  partial fragments for later. Paused jobs stay under **Active** and survive *Clear finished*, but
+  are not counted as downloading. Resume reuses the job's original settings and playlist progress.
 - **Filters** for All / Active / Done / Failed, plus *Clear finished*.
 - **Playlists** — automatic single-video vs playlist detection. Playlists show their title, video
   count, and destination folder before download; all videos are saved into one folder named after
@@ -151,8 +154,9 @@ fresh.
    automatically and queued together.
 
 Downloads appear in the **Downloads** panel on the right. Each card shows live progress, speed, ETA,
-and size; expand **Show log** to see yt-dlp output. Cancelled jobs can be retried; finished jobs can
-be removed or cleared in bulk.
+and size; expand **Show log** to see yt-dlp output. Queued and running jobs can be paused and
+resumed; pausing is unavailable during post-processing. Cancelled jobs can be retried; finished jobs
+can be removed or cleared in bulk.
 
 ### Keyboard shortcuts
 
@@ -227,7 +231,7 @@ without `%(id)s` can overwrite files with identical titles.
 The numbering toggle is available in the sidebar (when **Playlist** is enabled), in
 **Settings → Behaviour**, and in `~/.config/tubedock/config.json` as `number_playlist`.
 
-### Unavailable videos, failures, cancellation, and retries
+### Unavailable videos, failures, pause/resume, cancellation, and retries
 
 - Playlists run with yt-dlp's `--ignore-errors`, so unavailable, private, deleted, or region-blocked
   entries are skipped while the rest continue. Unavailable entries are flagged in the preview when
@@ -236,10 +240,15 @@ The numbering toggle is available in the sidebar (when **Playlist** is enabled),
   shows totals such as `2 of 3 saved` and a failure count so partial results are obvious.
 - **Retry** re-runs the playlist and lets yt-dlp skip files that already exist (`already saved`).
   Only missing items are downloaded. Permanently unavailable/private entries will fail again.
-- **Cancel** terminates the job's process group and removes its temporary fragments. Each job gets
-  its own temporary directory under the system temp directory (`tubedock-<pid>-<id>`), and finished
-  intermediates are moved into the destination. If a cancelled playlist saved nothing, its empty
-  playlist folder is removed too.
+- **Pause** terminates the job's process group but keeps its temporary fragments and playlist
+  folder so **Resume** can continue where it left off. Saved and failed playlist items are kept,
+  the interrupted item returns to waiting, and the concurrency slot is freed.
+- **Cancel** terminates the job's process group and removes its temporary fragments. On a paused
+  job, Cancel removes its temporary fragments directly. Each job gets its own temporary directory
+  under the system temp directory (`tubedock-<pid>-<id>`), and finished intermediates are moved
+  into the destination. If a cancelled playlist saved nothing, its empty playlist folder is removed
+  too. Paused temporary files are cleaned up when the job is cancelled, removed, or when the app
+  exits.
 - If no video can be downloaded at all, the job reports *"No downloadable videos were found in this
   playlist."*
 
@@ -316,9 +325,11 @@ cargo test --locked --all-targets
 cargo clippy --locked --all-targets
 ```
 
-The 11 unit tests cover playlist folder/file sanitization, yt-dlp argument building for single
-videos and numbered/unnumbered playlists, playlist item parsing, skipped-entry detection, and
-playlist metadata parsing. See [CONTRIBUTING.md](CONTRIBUTING.md) for the manual GUI test checklist.
+Unit tests cover playlist folder/file sanitization, yt-dlp argument building for single videos and
+numbered/unnumbered playlists, playlist item parsing, skipped-entry detection, playlist metadata
+parsing, and pause/resume lifecycle handling (queued pause, temp-dir preservation, PID-insert races,
+and playlist item suspension). See [CONTRIBUTING.md](CONTRIBUTING.md) for the manual GUI test
+checklist.
 
 ## Releases
 

@@ -12,6 +12,7 @@ use std::f32::consts::PI;
 pub enum Icon {
     Download,
     Play,
+    Pause,
     Stop,
     Folder,
     Sliders,
@@ -72,6 +73,19 @@ impl Icon {
             Icon::Play => {
                 let pts = vec![np(r, 0.22, 0.06), np(r, 0.94, 0.50), np(r, 0.22, 0.94)];
                 painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+            }
+            Icon::Pause => {
+                let radius = Rounding::same(side * 0.07);
+                painter.rect_filled(
+                    Rect::from_min_max(np(r, 0.22, 0.12), np(r, 0.40, 0.88)),
+                    radius,
+                    color,
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(np(r, 0.60, 0.12), np(r, 0.78, 0.88)),
+                    radius,
+                    color,
+                );
             }
             Icon::Stop => {
                 painter.rect_filled(

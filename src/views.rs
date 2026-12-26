@@ -15,6 +15,8 @@ use egui::{
 use std::path::Path;
 
 pub enum JobAction {
+    Pause,
+    Resume,
     Cancel,
     Retry,
     Remove,
@@ -651,6 +653,8 @@ impl TubeDock {
         }
         for (id, a) in actions {
             match a {
+                JobAction::Pause => self.pause_job(id),
+                JobAction::Resume => self.resume_job(id, ctx),
                 JobAction::Cancel => self.cancel_job(id),
                 JobAction::Retry => self.retry_job(id, ctx),
                 JobAction::Remove => self.remove_job(id),
@@ -948,6 +952,7 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
     let border_col = match &job.state {
         JobState::Running => mix(pal.border, pal.accent, 0.55),
         JobState::Post(_) => mix(pal.border, pal.warn, 0.45),
+        JobState::Paused => mix(pal.border, pal.warn, 0.35),
         JobState::Failed(_) => mix(pal.border, pal.err, 0.55),
         _ => pal.border,
     };
@@ -1026,12 +1031,47 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
                                         action = Some(JobAction::Retry);
                                     }
                                 }
+                                JobState::Paused => {
+                                    if icon_button(ui, Icon::Close, BtnKind::Ghost, Vec2::new(28.0, 26.0), true)
+                                        .on_hover_text("Cancel paused download")
+                                        .clicked()
+                                    {
+                                        action = Some(JobAction::Cancel);
+                                    }
+                                    if icon_button(ui, Icon::Play, BtnKind::Ghost, Vec2::new(28.0, 26.0), true)
+                                        .on_hover_text("Resume download")
+                                        .clicked()
+                                    {
+                                        action = Some(JobAction::Resume);
+                                    }
+                                }
                                 _ => {
                                     if icon_button(ui, Icon::Close, BtnKind::Ghost, Vec2::new(28.0, 26.0), true)
                                         .on_hover_text("Cancel download")
                                         .clicked()
                                     {
                                         action = Some(JobAction::Cancel);
+                                    }
+                                    let can_pause = matches!(
+                                        job.state,
+                                        JobState::Queued | JobState::Running
+                                    ) && !job.pausing;
+                                    let pause = icon_button(
+                                        ui,
+                                        Icon::Pause,
+                                        BtnKind::Ghost,
+                                        Vec2::new(28.0, 26.0),
+                                        can_pause,
+                                    );
+                                    let pause = if job.pausing {
+                                        pause.on_hover_text("Pausing…")
+                                    } else if matches!(job.state, JobState::Post(_)) {
+                                        pause.on_hover_text("Cannot pause while processing")
+                                    } else {
+                                        pause.on_hover_text("Pause download")
+                                    };
+                                    if pause.clicked() {
+                                        action = Some(JobAction::Pause);
                                     }
                                 }
                             }
@@ -1074,6 +1114,7 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
                 }
                 JobState::Running => widgets::progress_bar(ui.painter(), bar, job.progress, pal, true, time),
                 JobState::Post(_) => widgets::indeterminate_bar(ui.painter(), bar, pal, time),
+                JobState::Paused => widgets::progress_bar(ui.painter(), bar, job.progress, pal, false, time),
                 JobState::Done => widgets::progress_bar(ui.painter(), bar, 1.0, pal, false, time),
                 JobState::Failed(_) => {
                     let err_pal = Palette {
@@ -1095,9 +1136,13 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
             match &job.state {
                 JobState::Queued => {
                     ui.horizontal(|ui| {
-                        let qmsg = match &job.playlist {
-                            Some(pl) => format!("Waiting for a free slot…  {} videos", pl.total),
-                            None => "Waiting for a free slot…".to_string(),
+                        let qmsg = if job.pausing {
+                            "Pausing…".to_string()
+                        } else {
+                            match &job.playlist {
+                                Some(pl) => format!("Waiting for a free slot…  {} videos", pl.total),
+                                None => "Waiting for a free slot…".to_string(),
+                            }
                         };
                         text::label_line(
                             ui,
@@ -1106,7 +1151,11 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
                             pal.muted,
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            widgets::pill(ui, "QUEUED", pal.muted, alpha(pal.muted, 26));
+                            if job.pausing {
+                                widgets::pill(ui, "PAUSING", pal.warn, alpha(pal.warn, 30));
+                            } else {
+                                widgets::pill(ui, "QUEUED", pal.muted, alpha(pal.muted, 26));
+                            }
                         });
                     });
                 }
@@ -1121,19 +1170,23 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
                         )
                     });
                     ui.horizontal(|ui| {
-                        let label = match &pl_status {
-                            Some((_, _, total, Some(cur), _)) => {
-                                format!("Downloading {} of {total}", cur)
-                            }
-                            Some((done, failed, total, None, _)) => {
-                                let finished = done + failed;
-                                if finished >= *total && *total > 0 {
-                                    format!("Finishing {total} videos")
-                                } else {
-                                    format!("Preparing next video… {} of {total}", (finished + 1).min(*total))
+                        let label = if job.pausing {
+                            "Pausing…".to_string()
+                        } else {
+                            match &pl_status {
+                                Some((_, _, total, Some(cur), _)) => {
+                                    format!("Downloading {} of {total}", cur)
                                 }
+                                Some((done, failed, total, None, _)) => {
+                                    let finished = done + failed;
+                                    if finished >= *total && *total > 0 {
+                                        format!("Finishing {total} videos")
+                                    } else {
+                                        format!("Preparing next video… {} of {total}", (finished + 1).min(*total))
+                                    }
+                                }
+                                None => "Downloading".to_string(),
                             }
-                            None => "Downloading".to_string(),
                         };
                         text::label_line(
                             ui,
@@ -1202,6 +1255,39 @@ fn job_card(ui: &mut Ui, job: &mut Job, pal: &Palette, time: f64) -> Option<JobA
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             widgets::pill(ui, "PROCESSING", mix(pal.warn, Color32::WHITE, 0.2), alpha(pal.warn, 34));
+                        });
+                    });
+                }
+                JobState::Paused => {
+                    let msg = match &job.playlist {
+                        Some(pl) => {
+                            let done = pl.done();
+                            let failed = pl.failed();
+                            if done + failed > 0 {
+                                format!(
+                                    "Paused  ·  {done} of {} saved{}",
+                                    pl.total,
+                                    if failed > 0 { format!("  ·  {failed} failed") } else { String::new() }
+                                )
+                            } else {
+                                format!(
+                                    "Paused  ·  {} {} waiting",
+                                    pl.total,
+                                    if pl.total == 1 { "video" } else { "videos" }
+                                )
+                            }
+                        }
+                        None => "Paused  ·  resume when ready".to_string(),
+                    };
+                    ui.horizontal(|ui| {
+                        text::label_line(
+                            ui,
+                            &msg,
+                            FontId::proportional(12.0),
+                            mix(pal.warn, Color32::WHITE, 0.25),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            widgets::pill(ui, "PAUSED", mix(pal.warn, Color32::WHITE, 0.2), alpha(pal.warn, 34));
                         });
                     });
                 }

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Per-job Pause/Resume for queued and running downloads. Pausing stops the job's
+  process group, keeps partial files in its per-job temp directory for resuming,
+  and frees the concurrency slot. Paused jobs stay under **Active** and survive
+  **Clear finished**, but are not counted as downloading or in total speed.
+  Resume reuses the job's original settings and preserves saved/failed playlist
+  items. Cancel or Remove on a paused job deletes its temporary files, and
+  paused jobs' temporary files are cleaned up on app exit.
+
 ### Fixed
 
 - Arabic text now renders correctly in the UI: added Arabic font fallback,
